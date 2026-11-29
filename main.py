@@ -644,8 +644,11 @@ def submit_test(submission: TestSubmission, conn: sqlite3.Connection = Depends(g
         is_correct = selected == correct
         score += is_correct
         review.append({
+            "question_id": qid,
             "text": row["text"],
             "selected_text": row[f"option_{selected.lower()}"] if selected else None,
+            "selected_option": selected,
+            "correct_option": correct,
             "correct_text": row[f"option_{correct.lower()}"],
             "is_correct": is_correct,
         })

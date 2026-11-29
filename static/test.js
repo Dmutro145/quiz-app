@@ -15,6 +15,8 @@
   let timerId = null;
   let busy = false;
   let elapsedSeconds = 0;
+  let resultData = null;
+  let showMistakesOnly = false;
 
   $('studentInfo').textContent = `${student.full_name} · ${student.group_name}`;
   $('lectureTitle').textContent = student.lecture_title;
@@ -45,6 +47,8 @@
   // ---------- старт
   function load() {
     show('loading');
+    document.querySelector('.narrow').classList.remove('result-mode');
+    document.querySelector('main.wrap').classList.remove('result-page');
     answers = {}; index = 0; busy = false;
     api(`/api/lectures/${student.lecture_id}/test?limit=10`)
       .then((data) => {
@@ -139,44 +143,100 @@
 
   function showResult(data) {
     const grade = Math.max(1, Math.min(12, Math.floor((data.percent * 12) / 100)));
-    $('gradeText').textContent = `${grade} ${grade === 1 ? 'бал' : grade < 5 ? 'бали' : 'балів'}`;
-    $('percentSummary').textContent = `Результат: ${Math.round(data.percent)}%`;
-    $('verdict').textContent = data.percent >= 90 ? 'Відмінний результат'
-      : data.passed ? 'Добрий результат' : 'Варто повторити матеріал';
-    $('statusPill').replaceChildren(h('span', { class: 'status ' + (data.passed ? 'ok' : 'low') },
-      icon(data.passed ? 'check' : 'x'), data.passed ? 'Залік' : 'Не складено'));
-    $('scoreText').textContent = `${data.score} з ${data.total}`;
-    $('percentText').textContent = `${Math.round(data.percent)}%`;
-    $('timeText').textContent = `Час проходження: ${formatDuration(Math.min(elapsedSeconds, TEST_DURATION_SECONDS))}`;
+    const unanswered = data.review.filter((item) => !item.selected_option).length;
+    const incorrect = data.total - data.score - unanswered;
+    resultData = data;
+    showMistakesOnly = false;
+    $('resultLecture').textContent = student.lecture_title;
+    $('gradeValue').textContent = grade;
+    $('statusPill').replaceChildren(h('span', {
+      class: 'result-status ' + (data.passed ? 'passed' : 'failed'),
+    }, icon(data.passed ? 'check' : 'x'), data.passed ? 'Складено' : 'Не складено'));
+    $('percentSummary').textContent = `${Math.round(data.percent)}%`;
+    $('correctCount').textContent = `${data.score} з ${data.total}`;
+    $('wrongCount').textContent = incorrect;
+    $('unansweredCount').textContent = unanswered;
+    $('timeText').textContent = formatDuration(Math.min(elapsedSeconds, TEST_DURATION_SECONDS));
+    $('allCount').textContent = data.total;
+    $('mistakeCount').textContent = incorrect + unanswered;
+    document.querySelector('.narrow').classList.add('result-mode');
+    document.querySelector('main.wrap').classList.add('result-page');
     show('result');
+    renderResultReview();
 
-    // анімація кільця (довжина кола = 2πr ≈ 326.7)
-    const circumference = 2 * Math.PI * 52;
-    requestAnimationFrame(() => {
-      $('ringFill').setAttribute('stroke-dasharray', `${(circumference * data.percent) / 100} ${circumference}`);
-    });
-
-    $('review').replaceChildren(
-      h('h3', { text: 'Розбір відповідей' }),
-      ...data.review.map((item, i) => h('div', { class: 'review-item ' + (item.is_correct ? 'ok' : 'bad') },
-        h('span', { class: 'mark' }, icon(item.is_correct ? 'check' : 'x')),
-        h('div', {},
-          h('div', { class: 'q', text: `${i + 1}. ${item.text}` }),
-          item.is_correct
-            ? h('div', { class: 'a' }, 'Ваша відповідь: ', h('b', { text: item.selected_text }))
-            : h('div', { class: 'a' },
-                'Ваша відповідь: ', h('b', { text: item.selected_text || 'немає відповіді' }),
-                h('br'), 'Правильно: ', h('b', { text: item.correct_text })),
-        ),
-      )),
-    );
     window.scrollTo({ top: 0, behavior: 'smooth' });
+  }
+
+  function renderResultReview() {
+    const review = resultData.review;
+    const visibleReview = showMistakesOnly
+      ? review.filter((item) => !item.is_correct)
+      : review;
+
+    $('allAnswersBtn').classList.toggle('active', !showMistakesOnly);
+    $('mistakesBtn').classList.toggle('active', showMistakesOnly);
+    $('allAnswersBtn').setAttribute('aria-pressed', String(!showMistakesOnly));
+    $('mistakesBtn').setAttribute('aria-pressed', String(showMistakesOnly));
+    $('resultDots').replaceChildren(...review.map((item, i) => h('button', {
+      type: 'button',
+      text: String(i + 1),
+      class: 'result-dot ' + (item.is_correct ? 'correct' : item.selected_option ? 'wrong' : 'unanswered'),
+      'aria-label': `Питання ${i + 1}: ${item.is_correct ? 'правильно' : item.selected_option ? 'неправильно' : 'без відповіді'}`,
+      onclick: () => {
+        if (showMistakesOnly && item.is_correct) {
+          showMistakesOnly = false;
+          renderResultReview();
+        }
+        document.getElementById(`review-${i}`).scrollIntoView({ behavior: 'smooth', block: 'start' });
+      },
+    })));
+
+    $('review').replaceChildren(...(visibleReview.length ? visibleReview.map((item) => {
+      const i = review.indexOf(item);
+      const isUnanswered = !item.selected_option;
+      const stateLabel = item.is_correct ? 'Правильно' : isUnanswered ? 'Без відповіді' : 'Неправильно';
+      const stateClass = item.is_correct ? 'correct' : isUnanswered ? 'unanswered' : 'wrong';
+      const questionOptions = questions.find((question) => question.id === item.question_id).options;
+      return h('article', {
+        id: `review-${i}`,
+        class: 'review-item ' + stateClass,
+      },
+        h('div', { class: 'review-question-header' },
+          h('span', { class: 'review-index', text: `Питання ${i + 1} з ${review.length}` }),
+          h('span', { class: `review-status ${stateClass}` },
+            item.is_correct ? icon('check') : isUnanswered ? '—' : icon('x'),
+            stateLabel,
+          ),
+        ),
+        h('h3', { class: 'q', text: item.text }),
+        h('div', { class: 'review-options' },
+          ...questionOptions.map((option, optionIndex) => {
+            const isCorrect = option.key === item.correct_option;
+            const isSelected = option.key === item.selected_option;
+            const className = 'review-option' + (isCorrect ? ' correct' : '')
+              + (isSelected && !isCorrect ? ' selected-wrong' : '');
+            const label = isSelected && isCorrect ? 'Ваша відповідь · правильно'
+              : isSelected ? 'Ваша відповідь'
+                : isCorrect ? 'Правильна відповідь' : '';
+            return h('div', { class: className },
+              h('span', { class: 'review-letter', text: LETTERS[optionIndex] }),
+              h('span', { class: 'review-option-text', text: option.text }),
+              label ? h('span', { class: 'review-option-label' },
+                isCorrect ? icon('check') : icon('x'), label,
+              ) : null,
+            );
+          }),
+        ),
+      );
+    }) : [h('p', { class: 'review-empty', text: 'Немає помилок — чудова робота!' })]));
   }
 
   // ---------- події
   $('prevBtn').addEventListener('click', () => go(-1));
   $('nextBtn').addEventListener('click', () => (index === questions.length - 1 ? finish(false) : go(1)));
   $('againBtn').addEventListener('click', load);
+  $('allAnswersBtn').addEventListener('click', () => { showMistakesOnly = false; renderResultReview(); });
+  $('mistakesBtn').addEventListener('click', () => { showMistakesOnly = true; renderResultReview(); });
 
   document.addEventListener('keydown', (event) => {
     if ($('quiz').hidden || busy || event.ctrlKey || event.metaKey || event.altKey) return;

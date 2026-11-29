@@ -52,9 +52,9 @@ def test_pages_are_served(client):
     assert client.get("/test").status_code == 200
     teacher_page = client.get("/teacher")
     assert teacher_page.status_code == 200
-    assert "/static/style.css?v=14" in teacher_page.text
+    assert "/static/style.css?v=16" in teacher_page.text
     test_page = client.get("/test").text
-    assert "/static/test.js?v=3" in test_page
+    assert "/static/test.js?v=5" in test_page
     assert "/static/teacher.js?v=7" in teacher_page.text
     assert "/static/home.css?v=9" in client.get("/").text
     home_page = client.get("/").text
@@ -209,6 +209,22 @@ def test_all_correct_gives_full_score(client):
     assert data["score"] == data["total"] == len(test["questions"])
     assert data["percent"] == 100.0 and data["passed"] is True
     assert all(item["is_correct"] for item in data["review"])
+
+
+def test_review_includes_question_and_selected_and_correct_answer_keys(client):
+    test = start_test(client, limit=1)
+    chosen = answers_for(test, correct=False)[0]
+    data = submit(client, test, [chosen]).json()
+    review = data["review"][0]
+    conn = raw_db()
+    row = conn.execute("SELECT * FROM questions WHERE id = ?", (test["questions"][0]["id"],)).fetchone()
+    conn.close()
+
+    assert review["question_id"] == test["questions"][0]["id"]
+    assert review["selected_option"] == chosen["selected_option"]
+    assert review["correct_option"] == row["correct"]
+    assert review["selected_text"] == row[f"option_{chosen['selected_option'].lower()}"]
+    assert review["correct_text"] == row[f"option_{row['correct'].lower()}"]
 
 
 def test_all_wrong_gives_zero(client):

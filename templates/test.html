@@ -36,33 +36,48 @@
   </section>
 
   <section id="result" class="glass result reveal" hidden>
-    <div class="eyebrow">Тест завершено</div>
-    <div class="grade-summary" id="gradeSummary">
-      <span>Ваша оцінка за 12-бальною шкалою</span>
-      <strong id="gradeText">0 балів</strong>
-      <small id="percentSummary">Результат: 0%</small>
+    <div class="result-layout">
+      <aside class="result-sidebar">
+        <div class="result-course">
+          <strong>Результат тесту</strong>
+          <span id="resultLecture"></span>
+        </div>
+        <div class="result-grade">
+          <strong id="gradeValue">0</strong>
+          <span>із 12 балів</span>
+        </div>
+        <div id="statusPill"></div>
+        <div class="result-stats">
+          <div><span>Результат</span><strong id="percentSummary">0%</strong></div>
+          <div><span>Правильно</span><strong class="stat-correct" id="correctCount">0 з 0</strong></div>
+          <div><span>Неправильно</span><strong class="stat-wrong" id="wrongCount">0</strong></div>
+          <div><span>Без відповіді</span><strong id="unansweredCount">0</strong></div>
+          <div><span>Час проходження</span><strong id="timeText">00:00</strong></div>
+        </div>
+        <div class="result-question-nav">
+          <h3>Усі питання</h3>
+          <div id="resultDots" aria-label="Навігація за питаннями"></div>
+        </div>
+        <button type="button" class="btn primary block" id="againBtn"><svg class="i"><use href="#i-refresh"/></svg>Пройти ще раз</button>
+        <a class="result-home" href="/">На головну</a>
+      </aside>
+
+      <div class="result-review-column">
+        <div class="review-heading">
+          <h2>Розбір відповідей</h2>
+          <div class="review-filters" role="group" aria-label="Фільтр питань">
+            <button type="button" id="allAnswersBtn" class="active">Усі <span id="allCount">0</span></button>
+            <button type="button" id="mistakesBtn">Лише помилки <span id="mistakeCount">0</span></button>
+          </div>
+        </div>
+        <div class="review-legend">
+          <span><i class="legend-correct"><svg class="i"><use href="#i-check"/></svg></i>Правильна відповідь</span>
+          <span><i class="legend-wrong"><svg class="i"><use href="#i-x"/></svg></i>Ваша неправильна відповідь</span>
+        </div>
+        <div id="review"></div>
+      </div>
     </div>
-    <div class="ring" id="ring">
-      <svg width="176" height="176" viewBox="0 0 120 120" aria-hidden="true">
-        <defs>
-          <linearGradient id="ringGrad" x1="0" y1="0" x2="1" y2="1">
-            <stop offset="0" stop-color="#3f5bf5"/><stop offset="1" stop-color="#7c4dff"/>
-          </linearGradient>
-        </defs>
-        <circle class="track" cx="60" cy="60" r="52" fill="none" stroke-width="8"></circle>
-        <circle class="fill" id="ringFill" cx="60" cy="60" r="52" fill="none" stroke-width="8" stroke-dasharray="0 327"></circle>
-      </svg>
-      <div class="ring-label"><b id="percentText">0%</b><span id="scoreText">0 з 0</span></div>
-    </div>
-    <h2 id="verdict"></h2>
-    <div id="statusPill"></div>
-    <p class="muted" id="timeText" style="margin-top:14px"></p>
-    <div class="result-actions">
-      <button type="button" class="btn primary" id="againBtn"><svg class="i"><use href="#i-refresh"/></svg>Пройти ще раз</button>
-      <a class="btn ghost" href="/">На головну</a>
-    </div>
-    <div class="review" id="review"></div>
   </section>
 </div>
 {% endblock %}
-{% block scripts %}<script src="/static/test.js?v=3"></script>{% endblock %}
+{% block scripts %}<script src="/static/test.js?v=5"></script>{% endblock %}
