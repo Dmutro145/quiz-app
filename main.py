@@ -620,10 +620,12 @@ def submit_test(
         raise HTTPException(status_code=404, detail="Тест не знайдено або він застарів. Почніть заново.")
 
     # Атомарно «спалюємо» токен: повторно надіслати результат не вийде.
+        # Токен «спалюємо» в тій самій транзакції, що й запис результату.
+    # Поки немає commit(), зміна не збережена: якщо нижче щось впаде,
+    # з'єднання закриється без commit і SQLite відкотить усе, включно з used = 1.
     claimed = conn.execute(
         "UPDATE test_sessions SET used = 1 WHERE token = ? AND used = 0", (submission.token,)
     )
-    conn.commit()
     if claimed.rowcount == 0:
         raise HTTPException(status_code=409, detail="Цей тест уже завершено")
 
