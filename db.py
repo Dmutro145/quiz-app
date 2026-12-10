@@ -86,6 +86,31 @@ CREATE TABLE IF NOT EXISTS student_sessions (
     created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
 );
 
+-- Журнал проходження тесту: кожне питання видається окремо, час фіксує сервер.
+-- Час зберігаємо як Unix-секунди (REAL) - так легко рахувати інтервали.
+CREATE TABLE IF NOT EXISTS test_answers (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    token TEXT NOT NULL REFERENCES test_sessions(token) ON DELETE CASCADE,
+    position INTEGER NOT NULL,
+    question_id INTEGER NOT NULL REFERENCES questions(id),
+    options_order TEXT NOT NULL,
+    issued_ts REAL NOT NULL,
+    answered_ts REAL,
+    selected_option TEXT CHECK (selected_option IN ('A','B','C','D')),
+    UNIQUE (token, position)
+);
+
+-- Події браузера: втрата фокусу, перехід на іншу вкладку, копіювання тощо.
+CREATE TABLE IF NOT EXISTS test_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    token TEXT NOT NULL REFERENCES test_sessions(token) ON DELETE CASCADE,
+    event_type TEXT NOT NULL,
+    position INTEGER,
+    ts REAL NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_test_answers_token ON test_answers(token);
+CREATE INDEX IF NOT EXISTS idx_test_events_token ON test_events(token);
 CREATE INDEX IF NOT EXISTS idx_questions_lecture ON questions(lecture_id);
 CREATE INDEX IF NOT EXISTS idx_results_lecture ON results(lecture_id);
 CREATE INDEX IF NOT EXISTS idx_student_sessions_student ON student_sessions(student_id);
@@ -110,10 +135,30 @@ def _migrate(conn: sqlite3.Connection) -> None:
         )
 
 
+def _migrate_test_sessions(conn: sqlite3.Connection) -> None:
+    """Нові поля сесії тесту: власник, серверний час старту, ліміт часу, час завершення."""
+    columns = {row["name"] for row in conn.execute("PRAGMA table_info(test_sessions)")}
+    if "student_id" not in columns:
+        conn.execute("ALTER TABLE test_sessions ADD COLUMN student_id INTEGER REFERENCES students(id)")
+    if "started_ts" not in columns:
+        conn.execute("ALTER TABLE test_sessions ADD COLUMN started_ts REAL")
+    if "time_limit_sec" not in columns:
+        conn.execute("ALTER TABLE test_sessions ADD COLUMN time_limit_sec INTEGER")
+    if "finished_ts" not in columns:
+        conn.execute("ALTER TABLE test_sessions ADD COLUMN finished_ts REAL")
+        
 def init_db() -> None:
     with closing(connect()) as conn:
         conn.executescript(SCHEMA)
         _migrate(conn)
+        
+def init_db() -> None:
+    with closing(connect()) as conn:
+        conn.executescript(SCHEMA)
+        _migrate(conn)
+        _migrate_test_sessions(conn)      # <-- новий рядок
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_results_student ON results(student_id)")
+        conn.commit()
         conn.execute("CREATE INDEX IF NOT EXISTS idx_results_student ON results(student_id)")
         conn.commit()
 

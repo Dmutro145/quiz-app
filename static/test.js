@@ -1,144 +1,163 @@
 (function () {
   const $ = (id) => document.getElementById(id);
   const LETTERS = ['A', 'B', 'C', 'D'];
+  const JSON_HEADERS = { 'Content-Type': 'application/json' };
 
-  let student = null;
-  try { student = JSON.parse(sessionStorage.getItem('studentData') || 'null'); } catch (e) { /* ігноруємо */ }
-  if (!student) { location.replace('/'); return; }
+  // З головної сторінки приходить лише вибір лекції; ім'я та групу сервер бере з акаунта студента.
+  let lecture = null;
+  try { lecture = JSON.parse(sessionStorage.getItem('studentData') || 'null'); } catch (e) { /* ігноруємо */ }
+  if (!lecture || !lecture.lecture_id) { location.replace('/'); return; }
 
   let token = '';
-  let questions = [];
-  let answers = {};          // question_id -> початкова літера варіанта (A–D)
-  let index = 0;
-  let startedAt = 0;
-  const TEST_DURATION_SECONDS = 10 * 60;
+  let total = 0;
+  let position = 0;          // номер поточного питання (з нуля), рахує сервер
+  let current = null;        // поточне питання {id, text, options}
+  let selected = null;       // обраний, але ще не надісланий варіант (A–D)
+  let deadline = 0;          // кінець тесту за годинником браузера: Date.now() + залишок від сервера
   let timerId = null;
   let busy = false;
-  let elapsedSeconds = 0;
+  let finished = false;
   let resultData = null;
   let showMistakesOnly = false;
+  let retryFinish = false;   // після збою мережі кнопка «Далі» повторює завершення
 
-  $('studentInfo').textContent = `${student.full_name} · ${student.group_name}`;
-  $('lectureTitle').textContent = student.lecture_title;
+  $('lectureTitle').textContent = lecture.lecture_title || '';
+  api('/api/student/me')
+    .then((me) => { if (me.authenticated) $('studentInfo').textContent = `${me.full_name} · ${me.group_name}`; })
+    .catch(() => { /* не критично */ });
 
   function show(id) {
     ['loading', 'errorBox', 'quiz', 'result'].forEach((name) => { $(name).hidden = name !== id; });
   }
 
-  function fail(message) {
+  function fail(message, needLogin = false) {
     stopTimer();
     $('errorText').textContent = message;
+    $('loginLink').hidden = !needLogin;
     show('errorBox');
   }
 
-  // ---------- таймер
+  // ---------- таймер (час завжди рахує сервер, браузер лише показує залишок)
+  function syncTimer(remainingSec) { deadline = Date.now() + remainingSec * 1000; }
+
   function tick() {
-    elapsedSeconds = Math.floor((Date.now() - startedAt) / 1000);
-    const remaining = Math.max(TEST_DURATION_SECONDS - elapsedSeconds, 0);
+    const remaining = Math.max(Math.ceil((deadline - Date.now()) / 1000), 0);
     $('timer').textContent = formatDuration(remaining);
     $('timer').closest('.timer').classList.toggle('low-time', remaining > 0 && remaining <= 60);
-    if (remaining === 0) {
-      stopTimer();
-      finish(true);
-    }
+    if (remaining === 0) finish();
   }
   function stopTimer() { if (timerId) { clearInterval(timerId); timerId = null; } }
 
-  // ---------- старт
-  function load() {
+  // ---------- журнал подій браузера (втрата фокусу, копіювання)
+  function logEvent(type) {
+    if (!token || finished) return;
+    fetch(`/api/tests/${token}/events`, {
+      method: 'POST', headers: JSON_HEADERS, body: JSON.stringify({ event_type: type }), keepalive: true,
+    }).catch(() => { /* журнал не має ламати тест */ });
+  }
+
+  // ---------- старт (або продовження незавершеного тесту)
+  async function begin() {
     show('loading');
     document.querySelector('.narrow').classList.remove('result-mode');
     document.querySelector('main.wrap').classList.remove('result-page');
-    answers = {}; index = 0; busy = false;
-    api(`/api/lectures/${student.lecture_id}/test?limit=10`)
-      .then((data) => {
-        token = data.token;
-        questions = data.questions;
-        startedAt = Date.now();
-        elapsedSeconds = 0;
-        $('timer').closest('.timer').classList.remove('low-time');
-        stopTimer(); tick(); timerId = setInterval(tick, 1000);
-        show('quiz');
-        render();
-      })
-      .catch((error) => fail(error.message));
+    finished = false; busy = false; selected = null; resultData = null;
+    try {
+      const data = await api('/api/tests/start', {
+        method: 'POST', headers: JSON_HEADERS,
+        body: JSON.stringify({ lecture_id: lecture.lecture_id, limit: 10 }),
+      });
+      token = data.token;
+      total = data.total;
+      position = data.position;
+      current = data.question;
+      $('lectureTitle').textContent = data.lecture_title;
+      syncTimer(data.remaining_sec);
+      stopTimer(); tick(); timerId = setInterval(tick, 1000);
+      if (!current) return finish();     // усі питання вже відповіли, лишилось завершити
+      show('quiz');
+      render();
+    } catch (error) {
+      fail(error.status === 401 ? 'Щоб пройти тест, увійдіть у кабінет студента.' : error.message,
+           error.status === 401);
+    }
   }
 
-  // ---------- відображення
+  // ---------- відображення поточного питання
   function render() {
-    const q = questions[index];
-    const total = questions.length;
-    $('qMeta').textContent = `Питання ${index + 1} з ${total}`;
-    $('qText').textContent = q.text;
-    $('progressBar').style.width = `${(Object.keys(answers).length / total) * 100}%`;
+    $('qMeta').textContent = `Питання ${position + 1} з ${total}`;
+    $('qText').textContent = current.text;
+    $('progressBar').style.width = `${(position / total) * 100}%`;
 
-    $('options').replaceChildren(...q.options.map((option, i) => {
-      const selected = answers[q.id] === option.key;
+    $('options').replaceChildren(...current.options.map((option, i) => {
+      const isSelected = selected === option.key;
       return h('button', {
-        type: 'button', class: 'option' + (selected ? ' selected' : ''),
-        role: 'radio', 'aria-checked': selected ? 'true' : 'false',
+        type: 'button', class: 'option' + (isSelected ? ' selected' : ''),
+        role: 'radio', 'aria-checked': isSelected ? 'true' : 'false',
         onclick: () => choose(i),
       }, h('span', { class: 'letter', text: LETTERS[i] }), h('span', { text: option.text }));
     }));
 
-    $('dots').replaceChildren(...questions.map((item, i) => h('button', {
-      type: 'button', text: String(i + 1),
-      class: 'dot' + (answers[item.id] ? ' answered' : '') + (i === index ? ' current' : ''),
-      'aria-label': `Питання ${i + 1}` + (answers[item.id] ? ' (є відповідь)' : ''),
-      onclick: () => { index = i; render(); },
-    })));
-
-    $('prevBtn').disabled = index === 0;
-    setNext(index === total - 1 ? 'Завершити' : 'Далі', index === total - 1 ? 'check' : 'arrow-right');
-  }
-
-  function setNext(label, iconName) {
-    $('nextBtn').replaceChildren(label, icon(iconName));
+    $('skipBtn').disabled = busy;
+    $('nextBtn').disabled = busy || !selected;
+    const last = position === total - 1;
+    $('nextBtn').replaceChildren(last ? 'Завершити' : 'Далі', icon(last ? 'check' : 'arrow-right'));
   }
 
   function choose(optionIndex) {
-    const q = questions[index];
-    const option = q.options[optionIndex];
+    if (busy || !current) return;
+    const option = current.options[optionIndex];
     if (!option) return;
-    answers[q.id] = option.key;
+    selected = option.key;
     render();
   }
 
-  function go(delta) {
-    const next = index + delta;
-    if (next >= 0 && next < questions.length) { index = next; render(); }
+  // ---------- відповідь на питання: сервер видає наступне
+  async function submit(optionKey) {
+    if (busy || finished || !current) return;
+    busy = true;
+    render();
+    try {
+      const data = await api(`/api/tests/${token}/answer`, {
+        method: 'POST', headers: JSON_HEADERS,
+        body: JSON.stringify({ question_id: current.id, selected_option: optionKey }),
+      });
+      position = data.position;
+      current = data.question;
+      selected = null;
+      syncTimer(data.remaining_sec);
+      busy = false;
+      if (!current) return finish();
+      render();
+    } catch (error) {
+      busy = false;
+      if (finished) return;
+      if (error.status === 409 || error.status === 404) {
+        // Час вийшов - забираємо результат; інакше просто синхронізуємось із сервером.
+        return Date.now() >= deadline - 1000 ? finish() : begin();
+      }
+      alert('Не вдалося надіслати відповідь: ' + error.message + '\nСпробуйте ще раз.');
+      render();
+    }
   }
 
   // ---------- завершення
-  function finish(fromTimeout = false) {
-    if (busy) return;
-    const unanswered = questions.length - Object.keys(answers).length;
-    if (!fromTimeout && unanswered > 0 && !confirm(`Без відповіді: ${unanswered}. Такі питання зарахуються як неправильні. Завершити тест?`)) return;
-
-    busy = true;
-    $('nextBtn').disabled = true;
-    $('nextBtn').replaceChildren('Перевірка…');
+  async function finish() {
+    if (finished) return;
+    finished = true;
     stopTimer();
-
-    api('/api/submit_test', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        token,
-        full_name: student.full_name,
-        group_name: student.group_name,
-        duration_sec: Math.min(Math.round((Date.now() - startedAt) / 1000), TEST_DURATION_SECONDS),
-        answers: Object.entries(answers).map(([id, key]) => ({ question_id: Number(id), selected_option: key })),
-      }),
-    })
-      .then(showResult)
-      .catch((error) => {
-        busy = false;
-        $('nextBtn').disabled = false;
-        setNext('Завершити', 'check');
-        if (error.status === 404 || error.status === 409) return fail(error.message);
-        alert('Не вдалося зберегти результат: ' + error.message + '\nСпробуйте ще раз.');
-      });
+    $('nextBtn').disabled = true;
+    $('skipBtn').disabled = true;
+    try {
+      showResult(await api(`/api/tests/${token}/finish`, { method: 'POST' }));
+    } catch (error) {
+      if (error.status === 404 || error.status === 409) return fail(error.message);
+      finished = false;
+      $('nextBtn').disabled = false;
+      $('nextBtn').replaceChildren('Спробувати ще раз', icon('refresh'));
+      retryFinish = true;
+      alert('Не вдалося зберегти результат: ' + error.message + '\nНатисніть «Спробувати ще раз».');
+    }
   }
 
   function showResult(data) {
@@ -147,7 +166,7 @@
     const incorrect = data.total - data.score - unanswered;
     resultData = data;
     showMistakesOnly = false;
-    $('resultLecture').textContent = student.lecture_title;
+    $('resultLecture').textContent = $('lectureTitle').textContent;
     $('gradeValue').textContent = grade;
     $('statusPill').replaceChildren(h('span', {
       class: 'result-status ' + (data.passed ? 'passed' : 'failed'),
@@ -156,7 +175,7 @@
     $('correctCount').textContent = `${data.score} з ${data.total}`;
     $('wrongCount').textContent = incorrect;
     $('unansweredCount').textContent = unanswered;
-    $('timeText').textContent = formatDuration(Math.min(elapsedSeconds, TEST_DURATION_SECONDS));
+    $('timeText').textContent = formatDuration(data.duration_sec);
     $('allCount').textContent = data.total;
     $('mistakeCount').textContent = incorrect + unanswered;
     document.querySelector('.narrow').classList.add('result-mode');
@@ -196,7 +215,7 @@
       const isUnanswered = !item.selected_option;
       const stateLabel = item.is_correct ? 'Правильно' : isUnanswered ? 'Без відповіді' : 'Неправильно';
       const stateClass = item.is_correct ? 'correct' : isUnanswered ? 'unanswered' : 'wrong';
-      const questionOptions = questions.find((question) => question.id === item.question_id).options;
+      const questionOptions = item.options;
       return h('article', {
         id: `review-${i}`,
         class: 'review-item ' + stateClass,
@@ -232,18 +251,25 @@
   }
 
   // ---------- події
-  $('prevBtn').addEventListener('click', () => go(-1));
-  $('nextBtn').addEventListener('click', () => (index === questions.length - 1 ? finish(false) : go(1)));
-  $('againBtn').addEventListener('click', load);
+  $('nextBtn').addEventListener('click', () => {
+    if (retryFinish) { retryFinish = false; finish(); } else if (selected) submit(selected);
+  });
+  $('skipBtn').addEventListener('click', () => submit(null));
+  $('againBtn').addEventListener('click', begin);
   $('allAnswersBtn').addEventListener('click', () => { showMistakesOnly = false; renderResultReview(); });
   $('mistakesBtn').addEventListener('click', () => { showMistakesOnly = true; renderResultReview(); });
 
   document.addEventListener('keydown', (event) => {
     if ($('quiz').hidden || busy || event.ctrlKey || event.metaKey || event.altKey) return;
     if (['1', '2', '3', '4'].includes(event.key)) choose(Number(event.key) - 1);
-    else if (event.key === 'ArrowRight') go(1);
-    else if (event.key === 'ArrowLeft') go(-1);
+    else if (event.key === 'Enter' && selected) submit(selected);
   });
 
-  load();
+  window.addEventListener('blur', () => logEvent('blur'));
+  window.addEventListener('focus', () => logEvent('focus'));
+  document.addEventListener('visibilitychange', () => logEvent(document.hidden ? 'hidden' : 'visible'));
+  document.addEventListener('copy', () => logEvent('copy'));
+  document.addEventListener('paste', () => logEvent('paste'));
+
+  begin();
 })();

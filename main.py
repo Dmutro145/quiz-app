@@ -545,42 +545,6 @@ def delete_student(student_id: int, conn: sqlite3.Connection = Depends(get_conn)
 
 # ------------------------------------------------------------ проходження тесту
 
-@app.get("/api/lectures/{lecture_id}/test")
-def generate_test(
-    lecture_id: int,
-    limit: int = Query(DEFAULT_QUESTIONS, ge=1, le=MAX_QUESTIONS),
-    conn: sqlite3.Connection = Depends(get_conn),
-):
-    """Випадкові питання лекції + випадковий порядок варіантів. Правильних відповідей не віддаємо."""
-    lecture = conn.execute("SELECT id, title FROM lectures WHERE id = ?", (lecture_id,)).fetchone()
-    rows = conn.execute(
-        "SELECT id, text, option_a, option_b, option_c, option_d FROM questions WHERE lecture_id = ?",
-        (lecture_id,),
-    ).fetchall()
-    if not lecture or not rows:
-        raise HTTPException(status_code=404, detail="Питання для цієї лекції не знайдені")
-
-    questions = []
-    for row in random.sample(rows, min(limit, len(rows))):
-        # key - початкова літера варіанта в БД; саме її клієнт повертає при відповіді.
-        options = [{"key": k, "text": row[f"option_{k.lower()}"]} for k in "ABCD"]
-        random.shuffle(options)
-        questions.append({"id": row["id"], "text": row["text"], "options": options})
-
-    token = uuid.uuid4().hex
-    cutoff = utc_iso(datetime.now(timezone.utc) - timedelta(hours=SESSION_TTL_HOURS))
-    conn.execute("DELETE FROM test_sessions WHERE created_at < ?", (cutoff,))
-    conn.execute(
-        "INSERT INTO test_sessions (token, lecture_id, question_ids) VALUES (?, ?, ?)",
-        (token, lecture_id, json.dumps([q["id"] for q in questions])),
-    )
-    conn.commit()
-    return {
-        "token": token,
-        "lecture_id": lecture_id,
-        "lecture_title": lecture["title"],
-        "questions": questions,
-    }
 
 
 def normalize_group(value: str) -> str:
@@ -592,39 +556,209 @@ def normalize_name(value: str) -> str:
     return " ".join(value.split()).title()
 
 
-class AnswerItem(BaseModel):
+# ------------------------------------------------------- тест під контролем сервера
+# Сервер видає питання по одному, сам фіксує час видачі та відповіді й сам міряє тривалість.
+
+TEST_TIME_LIMIT_SEC = 10 * 60   # ліміт часу на весь тест
+TEST_TIME_GRACE_SEC = 3         # запас на мережеву затримку
+MAX_EVENTS_PER_TEST = 500       # захист журналу подій від переповнення
+
+
+class StartRequest(BaseModel):
+    lecture_id: int
+    limit: int = Field(default=DEFAULT_QUESTIONS, ge=1, le=MAX_QUESTIONS)
+
+
+class AnswerRequest(BaseModel):
     question_id: int
-    selected_option: Literal["A", "B", "C", "D"]
+    selected_option: Optional[Literal["A", "B", "C", "D"]] = None  # None = питання пропущено
 
 
-class TestSubmission(BaseModel):
-    model_config = ConfigDict(str_strip_whitespace=True)
-
-    token: str = Field(min_length=8, max_length=64)
-    full_name: str = Field(min_length=2, max_length=100)
-    group_name: str = Field(min_length=1, max_length=30)
-    answers: list[AnswerItem] = Field(max_length=100)
-    duration_sec: Optional[int] = Field(default=None, ge=0, le=86400)
+class EventRequest(BaseModel):
+    event_type: Literal[
+        "blur", "focus", "hidden", "visible", "copy", "paste",
+        "presence_ok", "presence_missed",
+    ]
 
 
-@app.post("/api/submit_test")
-def submit_test(
-    submission: TestSubmission,
-    conn: sqlite3.Connection = Depends(get_conn),
-    student=Depends(get_current_student),
-):
-    session = conn.execute(
-        "SELECT lecture_id, question_ids FROM test_sessions WHERE token = ?", (submission.token,)
-    ).fetchone()
-    if not session:
+def _get_own_session(conn: sqlite3.Connection, token: str, student: dict):
+    """Сесія тесту, що належить саме цьому студенту (чужу або відсутню не розрізняємо)."""
+    session = conn.execute("SELECT * FROM test_sessions WHERE token = ?", (token,)).fetchone()
+    if not session or session["student_id"] != student["id"]:
         raise HTTPException(status_code=404, detail="Тест не знайдено або він застарів. Почніть заново.")
+    return session
 
-    # Атомарно «спалюємо» токен: повторно надіслати результат не вийде.
-        # Токен «спалюємо» в тій самій транзакції, що й запис результату.
-    # Поки немає commit(), зміна не збережена: якщо нижче щось впаде,
-    # з'єднання закриється без commit і SQLite відкотить усе, включно з used = 1.
+
+def _answered_count(conn: sqlite3.Connection, token: str) -> int:
+    return conn.execute(
+        "SELECT COUNT(*) AS n FROM test_answers WHERE token = ? AND answered_ts IS NOT NULL",
+        (token,),
+    ).fetchone()["n"]
+
+
+def _remaining_sec(session) -> int:
+    left = session["started_ts"] + session["time_limit_sec"] - time.time()
+    return max(0, int(left))
+
+
+def _issue_question(conn: sqlite3.Connection, session, position: int):
+    """Видає питання з номером position (None, якщо питань більше немає).
+
+    Повторний виклик повертає те саме питання з тим самим порядком варіантів
+    і не зсуває час видачі - так працює відновлення після перезавантаження сторінки.
+    """
+    question_ids = json.loads(session["question_ids"])
+    if position >= len(question_ids):
+        return None
+    question_id = question_ids[position]
+    row = conn.execute("SELECT * FROM questions WHERE id = ?", (question_id,)).fetchone()
+
+    issued = conn.execute(
+        "SELECT options_order FROM test_answers WHERE token = ? AND position = ?",
+        (session["token"], position),
+    ).fetchone()
+    if issued:
+        order = json.loads(issued["options_order"])
+    else:
+        order = list("ABCD")
+        random.shuffle(order)
+        conn.execute(
+            """INSERT INTO test_answers (token, position, question_id, options_order, issued_ts)
+               VALUES (?, ?, ?, ?, ?)""",
+            (session["token"], position, question_id, json.dumps(order), time.time()),
+        )
+    return {
+        "id": question_id,
+        "text": row["text"],
+        "options": [{"key": k, "text": row[f"option_{k.lower()}"]} for k in order],
+    }
+
+
+@app.post("/api/tests/start")
+def start_controlled_test(
+    body: StartRequest,
+    conn: sqlite3.Connection = Depends(get_conn),
+    student=Depends(require_student),
+):
+    """Починає тест (або продовжує незавершений) і видає поточне питання."""
+    lecture = conn.execute("SELECT id, title FROM lectures WHERE id = ?", (body.lecture_id,)).fetchone()
+    ids = [r["id"] for r in conn.execute("SELECT id FROM questions WHERE lecture_id = ?", (body.lecture_id,))]
+    if not lecture or not ids:
+        raise HTTPException(status_code=404, detail="Питання для цієї лекції не знайдені")
+
+    now = time.time()
+    # Незавершений тест цієї лекції продовжуємо, а не видаємо новий набір питань.
+    session = conn.execute(
+        """SELECT * FROM test_sessions
+           WHERE student_id = ? AND lecture_id = ? AND used = 0
+             AND started_ts IS NOT NULL AND started_ts + time_limit_sec > ?
+           ORDER BY started_ts DESC LIMIT 1""",
+        (student["id"], body.lecture_id, now),
+    ).fetchone()
+
+    if session is None:
+        token = uuid.uuid4().hex
+        chosen = random.sample(ids, min(body.limit, len(ids)))
+        cutoff = utc_iso(datetime.now(timezone.utc) - timedelta(hours=SESSION_TTL_HOURS))
+        conn.execute("DELETE FROM test_sessions WHERE created_at < ?", (cutoff,))
+        conn.execute(
+            """INSERT INTO test_sessions
+               (token, lecture_id, question_ids, student_id, started_ts, time_limit_sec)
+               VALUES (?, ?, ?, ?, ?, ?)""",
+            (token, body.lecture_id, json.dumps(chosen), student["id"], now, TEST_TIME_LIMIT_SEC),
+        )
+        session = conn.execute("SELECT * FROM test_sessions WHERE token = ?", (token,)).fetchone()
+
+    position = _answered_count(conn, session["token"])
+    question = _issue_question(conn, session, position)
+    conn.commit()
+    return {
+        "token": session["token"],
+        "lecture_id": body.lecture_id,
+        "lecture_title": lecture["title"],
+        "total": len(json.loads(session["question_ids"])),
+        "position": position,
+        "time_limit_sec": session["time_limit_sec"],
+        "remaining_sec": _remaining_sec(session),
+        "question": question,
+    }
+
+
+@app.post("/api/tests/{token}/answer")
+def answer_controlled_question(
+    token: str,
+    body: AnswerRequest,
+    conn: sqlite3.Connection = Depends(get_conn),
+    student=Depends(require_student),
+):
+    """Приймає відповідь на поточне питання й видає наступне."""
+    session = _get_own_session(conn, token, student)
+    if session["used"]:
+        raise HTTPException(status_code=409, detail="Цей тест уже завершено")
+    if time.time() > session["started_ts"] + session["time_limit_sec"] + TEST_TIME_GRACE_SEC:
+        raise HTTPException(status_code=409, detail="Час тесту вийшов")
+
+    position = _answered_count(conn, token)
+    current = conn.execute(
+        "SELECT question_id FROM test_answers WHERE token = ? AND position = ? AND answered_ts IS NULL",
+        (token, position),
+    ).fetchone()
+    if not current or current["question_id"] != body.question_id:
+        raise HTTPException(status_code=409, detail="Це питання вже не активне")
+
+    updated = conn.execute(
+        """UPDATE test_answers SET answered_ts = ?, selected_option = ?
+           WHERE token = ? AND position = ? AND answered_ts IS NULL""",
+        (time.time(), body.selected_option, token, position),
+    )
+    if updated.rowcount == 0:
+        raise HTTPException(status_code=409, detail="Відповідь на це питання вже прийнято")
+
+    question = _issue_question(conn, session, position + 1)
+    conn.commit()
+    return {
+        "position": position + 1,
+        "total": len(json.loads(session["question_ids"])),
+        "remaining_sec": _remaining_sec(session),
+        "question": question,
+    }
+
+
+@app.post("/api/tests/{token}/events", status_code=204)
+def log_test_event(
+    token: str,
+    body: EventRequest,
+    conn: sqlite3.Connection = Depends(get_conn),
+    student=Depends(require_student),
+):
+    """Записує подію браузера (втрата фокусу, копіювання тощо) з серверним часом."""
+    session = _get_own_session(conn, token, student)
+    if not session["used"]:
+        count = conn.execute(
+            "SELECT COUNT(*) AS n FROM test_events WHERE token = ?", (token,)
+        ).fetchone()["n"]
+        if count < MAX_EVENTS_PER_TEST:
+            conn.execute(
+                "INSERT INTO test_events (token, event_type, position, ts) VALUES (?, ?, ?, ?)",
+                (token, body.event_type, _answered_count(conn, token), time.time()),
+            )
+            conn.commit()
+    return Response(status_code=204)
+
+
+@app.post("/api/tests/{token}/finish")
+def finish_controlled_test(
+    token: str,
+    conn: sqlite3.Connection = Depends(get_conn),
+    student=Depends(require_student),
+):
+    """Завершує тест: позначення токена, оцінювання і запис результату - в одній транзакції."""
+    session = _get_own_session(conn, token, student)
+    now = time.time()
+
     claimed = conn.execute(
-        "UPDATE test_sessions SET used = 1 WHERE token = ? AND used = 0", (submission.token,)
+        "UPDATE test_sessions SET used = 1, finished_ts = ? WHERE token = ? AND used = 0",
+        (now, token),
     )
     if claimed.rowcount == 0:
         raise HTTPException(status_code=409, detail="Цей тест уже завершено")
@@ -637,21 +771,25 @@ def submit_test(
             f"SELECT * FROM questions WHERE id IN ({placeholders})", question_ids
         ).fetchall()
     }
-
-    # Враховуємо лише питання з цього тесту, по одній відповіді на питання.
-    chosen = {a.question_id: a.selected_option for a in submission.answers if a.question_id in rows}
+    given = {
+        r["position"]: r
+        for r in conn.execute("SELECT * FROM test_answers WHERE token = ?", (token,)).fetchall()
+    }
 
     score = 0
     review = []
-    for qid in question_ids:
-        row = rows[qid]
-        selected = chosen.get(qid)
+    for position, question_id in enumerate(question_ids):
+        row = rows[question_id]
+        entry = given.get(position)
+        selected = entry["selected_option"] if entry else None
+        order = json.loads(entry["options_order"]) if entry else list("ABCD")
         correct = row["correct"]
         is_correct = selected == correct
         score += is_correct
         review.append({
-            "question_id": qid,
+            "question_id": question_id,
             "text": row["text"],
+            "options": [{"key": k, "text": row[f"option_{k.lower()}"]} for k in order],
             "selected_text": row[f"option_{selected.lower()}"] if selected else None,
             "selected_option": selected,
             "correct_option": correct,
@@ -659,10 +797,11 @@ def submit_test(
             "is_correct": is_correct,
         })
 
-    total = len(question_ids)  # питання без відповіді теж рахуються в total
-    student_id = student["id"] if student else None
-    full_name = normalize_name(student["full_name"] if student else submission.full_name)
-    group_name = normalize_group(student["group_name"] if student else submission.group_name)
+    total = len(question_ids)
+    # Тривалість рахує сервер; час після ліміту не враховується.
+    duration = int(min(now, session["started_ts"] + session["time_limit_sec"]) - session["started_ts"])
+    full_name = normalize_name(student["full_name"])
+    group_name = normalize_group(student["group_name"])
     lecture = conn.execute(
         """SELECT l.title AS lecture, l.discipline_id, d.name AS discipline
            FROM lectures l JOIN disciplines d ON d.id = l.discipline_id WHERE l.id = ?""",
@@ -674,8 +813,8 @@ def submit_test(
            (student_id, student_name, group_name, discipline_id, lecture_id, score,
             total_questions, duration_sec, created_at)
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-        (student_id, full_name, group_name, lecture["discipline_id"], session["lecture_id"],
-         score, total, submission.duration_sec, utc_iso(datetime.now(timezone.utc))),
+        (student["id"], full_name, group_name, lecture["discipline_id"], session["lecture_id"],
+         score, total, duration, utc_iso(datetime.now(timezone.utc))),
     )
     conn.commit()
 
@@ -694,11 +833,11 @@ def submit_test(
         "total": total,
         "percent": percent,
         "passed": percent >= PASS_PERCENT,
+        "duration_sec": duration,
         "review": review,
         "message": "Результат збережено!",
     }
-
-
+    
 # ------------------------------------------------------------- кабінет викладача
 
 def _where(discipline_id: Optional[int], lecture_id: Optional[int], group: Optional[str]):

@@ -19,29 +19,61 @@ def first_lecture_id(client):
     return client.get(f"/api/disciplines/{discipline['id']}/lectures").json()[0]["id"]
 
 
+def make_student(client, login="student-1", name="Іван Іванов", group="КН-21"):
+    """Створює студента (як викладач) і входить під ним. Повертає дані акаунта."""
+    created = client.post(
+        "/api/teacher/students", json={"login": login, "full_name": name, "group_name": group}
+    )
+    assert created.status_code == 200, created.text
+    logged = client.post(
+        "/api/student/login", json={"login": login, "password": created.json()["password"]}
+    )
+    assert logged.status_code == 200, logged.text
+    return logged.json()
+
+
 def start_test(client, lecture_id=None, limit=10):
+    """Починає тест у поточному акаунті (якщо ще ніхто не увійшов - створює студента)."""
+    if not client.get("/api/student/me").json()["authenticated"]:
+        make_student(client)
     lecture_id = lecture_id or first_lecture_id(client)
-    response = client.get(f"/api/lectures/{lecture_id}/test", params={"limit": limit})
-    assert response.status_code == 200
+    response = client.post("/api/tests/start", json={"lecture_id": lecture_id, "limit": limit})
+    assert response.status_code == 200, response.text
     return response.json()
 
 
-def submit(client, test, answers, name="Іван Іванов", group="КН-21", **extra):
-    payload = {"token": test["token"], "full_name": name, "group_name": group, "answers": answers}
-    payload.update(extra)
-    return client.post("/api/submit_test", json=payload)
-
-
-def answers_for(test, correct=True):
-    """Збирає відповіді: усі правильні або усі неправильні (беремо відповіді з БД)."""
+def right_answer(question_id):
     conn = raw_db()
-    result = []
-    for question in test["questions"]:
-        right = conn.execute("SELECT correct FROM questions WHERE id = ?", (question["id"],)).fetchone()["correct"]
-        chosen = right if correct else next(k for k in "ABCD" if k != right)
-        result.append({"question_id": question["id"], "selected_option": chosen})
-    conn.close()
-    return result
+    try:
+        return conn.execute("SELECT correct FROM questions WHERE id = ?", (question_id,)).fetchone()["correct"]
+    finally:
+        conn.close()
+
+
+def answer_all(client, test, correct=True, count=None):
+    """Відповідає на перші count питань (на всі, якщо None). Повертає видані питання."""
+    served = []
+    question = test["question"]
+    while question and (count is None or len(served) < count):
+        served.append(question)
+        good = right_answer(question["id"])
+        choice = good if correct else next(k for k in "ABCD" if k != good)
+        response = client.post(
+            f"/api/tests/{test['token']}/answer",
+            json={"question_id": question["id"], "selected_option": choice},
+        )
+        assert response.status_code == 200, response.text
+        question = response.json()["question"]
+    return served
+
+
+def run_test(client, lecture_id=None, limit=10, correct=True, count=None):
+    """Проходить тест повністю й завершує його. Повертає JSON результату."""
+    test = start_test(client, lecture_id, limit)
+    answer_all(client, test, correct, count)
+    done = client.post(f"/api/tests/{test['token']}/finish")
+    assert done.status_code == 200, done.text
+    return done.json()
 
 
 # ----------------------------------------------------------------------- сторінки
@@ -54,7 +86,7 @@ def test_pages_are_served(client):
     assert teacher_page.status_code == 200
     assert "/static/style.css?v=16" in teacher_page.text
     test_page = client.get("/test").text
-    assert "/static/test.js?v=5" in test_page
+    assert "/static/test.js?v=6" in test_page
     assert "/static/teacher.js?v=7" in teacher_page.text
     assert "/static/home.css?v=9" in client.get("/").text
     home_page = client.get("/").text
@@ -168,146 +200,104 @@ def test_each_question_has_valid_correct_answer(client):
     assert {r["correct"] for r in rows} <= set("ABCD")
 
 
-# ------------------------------------------------------------------ генерація тесту
+# ------------------------------------------------------------------ видача питань
 
-def test_generated_test_has_unique_questions_and_no_answers(client):
+def test_started_test_has_unique_questions_and_no_answers(client):
     test = start_test(client)
-    ids = [q["id"] for q in test["questions"]]
+    assert "correct" not in str(test)  # ключ відповіді не повинен потрапляти до клієнта
+    served = answer_all(client, test)
+    ids = [q["id"] for q in served]
     assert 1 <= len(ids) <= 10
     assert len(ids) == len(set(ids))
-    assert "correct" not in str(test)  # ключ відповіді не повинен потрапляти до клієнта
 
 
 def test_options_keep_mapping_to_database_text(client):
     test = start_test(client)
     conn = raw_db()
-    for question in test["questions"]:
+    for question in answer_all(client, test):
         row = conn.execute("SELECT * FROM questions WHERE id = ?", (question["id"],)).fetchone()
         assert sorted(o["key"] for o in question["options"]) == ["A", "B", "C", "D"]
         for option in question["options"]:
             assert option["text"] == row[f"option_{option['key'].lower()}"]
+    conn.close()
 
 
 def test_option_order_is_random(client):
-    lecture_id = first_lecture_id(client)
-    first_keys = {start_test(client, lecture_id)["questions"][0]["options"][0]["key"] for _ in range(25)}
+    test = start_test(client)
+    first_keys = {q["options"][0]["key"] for q in answer_all(client, test)}
     assert len(first_keys) > 1
 
 
 def test_limit_is_respected_and_validated(client):
     lecture_id = first_lecture_id(client)
-    assert len(start_test(client, lecture_id, limit=5)["questions"]) == 5
-    assert client.get(f"/api/lectures/{lecture_id}/test", params={"limit": 0}).status_code == 422
-    assert client.get("/api/lectures/99999/test").status_code == 404
+    assert start_test(client, lecture_id, limit=5)["total"] == 5
+    assert client.post("/api/tests/start", json={"lecture_id": lecture_id, "limit": 0}).status_code == 422
+    assert client.post("/api/tests/start", json={"lecture_id": 99999}).status_code == 404
 
 
 # ------------------------------------------------------------------- оцінювання
 
 def test_all_correct_gives_full_score(client):
-    test = start_test(client)
-    data = submit(client, test, answers_for(test, correct=True)).json()
-    assert data["score"] == data["total"] == len(test["questions"])
+    data = run_test(client, correct=True)
+    assert data["score"] == data["total"] == 10
     assert data["percent"] == 100.0 and data["passed"] is True
     assert all(item["is_correct"] for item in data["review"])
 
 
 def test_review_includes_question_and_selected_and_correct_answer_keys(client):
     test = start_test(client, limit=1)
-    chosen = answers_for(test, correct=False)[0]
-    data = submit(client, test, [chosen]).json()
-    review = data["review"][0]
+    question = test["question"]
     conn = raw_db()
-    row = conn.execute("SELECT * FROM questions WHERE id = ?", (test["questions"][0]["id"],)).fetchone()
+    row = conn.execute("SELECT * FROM questions WHERE id = ?", (question["id"],)).fetchone()
     conn.close()
+    wrong = next(k for k in "ABCD" if k != row["correct"])
+    client.post(f"/api/tests/{test['token']}/answer", json={"question_id": question["id"], "selected_option": wrong})
+    review = client.post(f"/api/tests/{test['token']}/finish").json()["review"][0]
 
-    assert review["question_id"] == test["questions"][0]["id"]
-    assert review["selected_option"] == chosen["selected_option"]
+    assert review["question_id"] == question["id"]
+    assert review["selected_option"] == wrong
     assert review["correct_option"] == row["correct"]
-    assert review["selected_text"] == row[f"option_{chosen['selected_option'].lower()}"]
+    assert review["selected_text"] == row[f"option_{wrong.lower()}"]
     assert review["correct_text"] == row[f"option_{row['correct'].lower()}"]
 
 
 def test_all_wrong_gives_zero(client):
-    test = start_test(client)
-    data = submit(client, test, answers_for(test, correct=False)).json()
+    data = run_test(client, correct=False)
     assert data["score"] == 0 and data["passed"] is False
 
 
 def test_unanswered_questions_count_in_total(client):
-    test = start_test(client)
-    one = answers_for(test, correct=True)[:1]
-    data = submit(client, test, one).json()
+    data = run_test(client, correct=True, count=1)
     assert data["score"] == 1
-    assert data["total"] == len(test["questions"])  # не 1/1
-
-
-def test_duplicate_answers_are_not_counted_twice(client):
-    test = start_test(client)
-    one = answers_for(test, correct=True)[0]
-    data = submit(client, test, [one] * 10).json()
-    assert data["score"] == 1
-
-
-def test_answers_for_foreign_questions_are_ignored(client):
-    test = start_test(client)
-    foreign_id = max(q["id"] for q in test["questions"]) + 1000
-    data = submit(client, test, [{"question_id": foreign_id, "selected_option": "A"}]).json()
-    assert data["score"] == 0 and data["total"] == len(test["questions"])
-
-
-def test_token_cannot_be_reused(client):
-    test = start_test(client)
-    assert submit(client, test, answers_for(test)).status_code == 200
-    assert submit(client, test, answers_for(test)).status_code == 409
+    assert data["total"] == 10  # не 1/1
 
 
 def test_unknown_token_is_rejected(client):
-    fake = {"token": "0" * 32, "questions": []}
-    assert submit(client, fake, []).status_code == 404
+    make_student(client)
+    assert client.post("/api/tests/" + "0" * 32 + "/finish").status_code == 404
 
 
-def test_input_validation(client):
+def test_invalid_option_is_rejected(client):
     test = start_test(client)
-    assert submit(client, test, [], name=" ").status_code == 422
-    assert submit(client, test, [], name="А" * 101).status_code == 422
-    bad_option = [{"question_id": test["questions"][0]["id"], "selected_option": "Z"}]
-    assert submit(client, test, bad_option).status_code == 422
+    bad = client.post(
+        f"/api/tests/{test['token']}/answer",
+        json={"question_id": test["question"]["id"], "selected_option": "Z"},
+    )
+    assert bad.status_code == 422
 
 
 # ---------------------------------------------------------- результати й аналітика
 
 def test_names_and_groups_are_normalized(client):
-    test = start_test(client)
-    submit(client, test, answers_for(test), name="  петренко   олена ", group=" кн-21 ")
+    make_student(client, "norm", name="  петренко   олена ", group=" кн-21 ")
+    run_test(client)
     row = client.get("/api/results").json()[0]
     assert row["student_name"] == "Петренко Олена" and row["group_name"] == "КН-21"
 
 
 def test_logged_in_student_sees_submitted_test_in_cabinet(client):
-    created = client.post(
-        "/api/teacher/students",
-        json={
-            "login": "student-test",
-            "full_name": "Тестовий Студент",
-            "group_name": "TEST",
-        },
-    )
-    assert created.status_code == 200
-    login = client.post(
-        "/api/student/login",
-        json={"login": "student-test", "password": created.json()["password"]},
-    )
-    assert login.status_code == 200
-
-    test = start_test(client)
-    submitted = submit(
-        client,
-        test,
-        answers_for(test),
-        name="Інше Ім'я",
-        group="ІНША-ГРУПА",
-    )
-    assert submitted.status_code == 200
+    account = make_student(client, "student-test", name="Тестовий Студент", group="TEST")
+    run_test(client)
 
     results = client.get("/api/student/results")
     assert results.status_code == 200
@@ -317,7 +307,7 @@ def test_logged_in_student_sees_submitted_test_in_cabinet(client):
     conn = raw_db()
     result = conn.execute("SELECT student_id, student_name, group_name FROM results").fetchone()
     conn.close()
-    assert result["student_id"] == login.json()["id"]
+    assert result["student_id"] == account["id"]
     assert result["student_name"] == "Тестовий Студент"
     assert result["group_name"] == "TEST"
 
@@ -329,10 +319,10 @@ def test_questions_in_database_are_unique(client):
 
 def test_results_and_analytics(client):
     lecture_id = first_lecture_id(client)
-    good = start_test(client, lecture_id)
-    bad = start_test(client, lecture_id)
-    submit(client, good, answers_for(good, True), name="Петренко Олена", group="КН-21")
-    submit(client, bad, answers_for(bad, False), name="Мельник Іван", group="КН-22")
+    make_student(client, "good", name="Петренко Олена", group="КН-21")
+    run_test(client, lecture_id, correct=True)
+    make_student(client, "bad", name="Мельник Іван", group="КН-22")
+    run_test(client, lecture_id, correct=False)
 
     results = client.get("/api/results").json()
     assert len(results) == 2
@@ -357,8 +347,8 @@ def test_analytics_on_empty_database(client):
 
 
 def test_csv_export_neutralizes_formulas(client):
-    test = start_test(client)
-    submit(client, test, answers_for(test), name="=HYPERLINK(1)")
+    make_student(client, "formula", name="=HYPERLINK(1)")
+    run_test(client)
     response = client.get("/api/export.csv")
     assert response.status_code == 200
     assert "'=Hyperlink(1)" in response.text  # ім'я нормалізоване, формула знешкоджена
