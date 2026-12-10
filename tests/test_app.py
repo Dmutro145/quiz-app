@@ -283,6 +283,45 @@ def test_names_and_groups_are_normalized(client):
     assert row["student_name"] == "Петренко Олена" and row["group_name"] == "КН-21"
 
 
+def test_logged_in_student_sees_submitted_test_in_cabinet(client):
+    created = client.post(
+        "/api/teacher/students",
+        json={
+            "login": "student-test",
+            "full_name": "Тестовий Студент",
+            "group_name": "TEST",
+        },
+    )
+    assert created.status_code == 200
+    login = client.post(
+        "/api/student/login",
+        json={"login": "student-test", "password": created.json()["password"]},
+    )
+    assert login.status_code == 200
+
+    test = start_test(client)
+    submitted = submit(
+        client,
+        test,
+        answers_for(test),
+        name="Інше Ім'я",
+        group="ІНША-ГРУПА",
+    )
+    assert submitted.status_code == 200
+
+    results = client.get("/api/student/results")
+    assert results.status_code == 200
+    assert len(results.json()) == 1
+    assert results.json()[0]["lecture_title"]
+
+    conn = raw_db()
+    result = conn.execute("SELECT student_id, student_name, group_name FROM results").fetchone()
+    conn.close()
+    assert result["student_id"] == login.json()["id"]
+    assert result["student_name"] == "Тестовий Студент"
+    assert result["group_name"] == "TEST"
+
+
 def test_questions_in_database_are_unique(client):
     rows = raw_db().execute("SELECT lecture_id, text FROM questions").fetchall()
     assert len(rows) == len({(r["lecture_id"], r["text"]) for r in rows})

@@ -608,7 +608,11 @@ class TestSubmission(BaseModel):
 
 
 @app.post("/api/submit_test")
-def submit_test(submission: TestSubmission, conn: sqlite3.Connection = Depends(get_conn)):
+def submit_test(
+    submission: TestSubmission,
+    conn: sqlite3.Connection = Depends(get_conn),
+    student=Depends(get_current_student),
+):
     session = conn.execute(
         "SELECT lecture_id, question_ids FROM test_sessions WHERE token = ?", (submission.token,)
     ).fetchone()
@@ -654,8 +658,9 @@ def submit_test(submission: TestSubmission, conn: sqlite3.Connection = Depends(g
         })
 
     total = len(question_ids)  # питання без відповіді теж рахуються в total
-    full_name = normalize_name(submission.full_name)
-    group_name = normalize_group(submission.group_name)
+    student_id = student["id"] if student else None
+    full_name = normalize_name(student["full_name"] if student else submission.full_name)
+    group_name = normalize_group(student["group_name"] if student else submission.group_name)
     lecture = conn.execute(
         """SELECT l.title AS lecture, l.discipline_id, d.name AS discipline
            FROM lectures l JOIN disciplines d ON d.id = l.discipline_id WHERE l.id = ?""",
@@ -664,9 +669,10 @@ def submit_test(submission: TestSubmission, conn: sqlite3.Connection = Depends(g
 
     conn.execute(
         """INSERT INTO results
-           (student_name, group_name, discipline_id, lecture_id, score, total_questions, duration_sec, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-        (full_name, group_name, lecture["discipline_id"], session["lecture_id"],
+           (student_id, student_name, group_name, discipline_id, lecture_id, score,
+            total_questions, duration_sec, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+        (student_id, full_name, group_name, lecture["discipline_id"], session["lecture_id"],
          score, total, submission.duration_sec, utc_iso(datetime.now(timezone.utc))),
     )
     conn.commit()
