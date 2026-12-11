@@ -180,6 +180,34 @@
     })));
   }
 
+  async function checkAI(token) {
+    const modal = $('riskModal');
+    const content = $('riskContent');
+    modal.style.display = 'flex';
+    content.textContent = 'Аналіз…';
+
+    try {
+      const report = await api(`/api/teacher/risk/${encodeURIComponent(token)}`);
+      const levels = { High: 'Високий', Medium: 'Середній', Low: 'Низький', Unknown: 'Недостатньо даних' };
+      const reasons = report.reasons || [];
+      const metrics = report.metrics;
+      const details = [
+        h('p', { text: `Рівень ризику: ${levels[report.risk_level] || report.risk_level} (${report.score}/100)` }),
+        metrics
+          ? h('p', { text: `Відповідей: ${metrics.questions_answered}; середній час: ${metrics.avg_time_per_question_sec} с; втрат фокусу: ${metrics.blur_events}; копіювань/вставок: ${metrics.copy_events}.` })
+          : h('p', { text: 'Недостатньо даних для оцінювання активності.' }),
+      ];
+      if (reasons.length) {
+        details.push(h('ul', {}, ...reasons.map((reason) => h('li', { text: reason }))));
+      } else {
+        details.push(h('p', { text: 'Підозрілу активність не виявлено.' }));
+      }
+      content.replaceChildren(...details);
+    } catch (error) {
+      content.textContent = `Не вдалося отримати аналіз: ${error.message}`;
+    }
+  }
+
   // ---------- таблиця
   function renderRows() {
     const term = $('search').value.trim().toLowerCase();
@@ -191,7 +219,7 @@
       (!groupTerm || r.group_name.toLowerCase().includes(groupTerm)));
     const body = $('rows');
     if (!rows.length) {
-      body.replaceChildren(h('tr', {}, h('td', { colspan: 5, class: 'muted', text: 'Немає результатів за цими умовами' })));
+      body.replaceChildren(h('tr', {}, h('td', { colspan: 6, class: 'muted', text: 'Немає результатів за цими умовами' })));
       return;
     }
     body.replaceChildren(...rows.map((r) => h('tr', {},
@@ -200,6 +228,15 @@
       h('td', { class: 'c-date' }, h('div', { text: formatDate(r.created_at) }), h('small', { text: 'Час ' + formatDuration(r.duration_sec) })),
       h('td', { class: 'c-result' }, h('span', { class: 'pill ' + levelOf(r.percent), text: `${Math.round(r.percent)}%` })),
       h('td', { class: 'c-score' }, h('strong', { text: `${r.score} / ${r.total_questions}` })),
+      h('td', { class: 'c-risk' },
+        h('button', {
+          type: 'button',
+          class: 'btn sm',
+          disabled: !r.session_token,
+          title: r.session_token ? 'Переглянути аналіз активності' : 'Для цього результату немає токена сесії',
+          onclick: () => checkAI(r.session_token),
+        }, '🤖 ШІ Аналіз'),
+      ),
     )));
   }
 
@@ -213,7 +250,7 @@
       renderRows();
       $('updatedAt').textContent = 'Оновлено ' + new Date().toLocaleTimeString('uk-UA', { hour: '2-digit', minute: '2-digit' });
     } catch (error) {
-      $('rows').replaceChildren(h('tr', {}, h('td', { colspan: 4, class: 'form-error', text: 'Не вдалося завантажити дані: ' + error.message })));
+      $('rows').replaceChildren(h('tr', {}, h('td', { colspan: 6, class: 'form-error', text: 'Не вдалося завантажити дані: ' + error.message })));
     }
   }
 
@@ -225,10 +262,52 @@
   $('searchGroup').addEventListener('input', renderRows);
 
   loadFilters().then(refresh).catch((error) => {
-    $('rows').replaceChildren(h('tr', {}, h('td', { colspan: 4, class: 'form-error', text: error.message })));
+    $('rows').replaceChildren(h('tr', {}, h('td', { colspan: 6, class: 'form-error', text: error.message })));
   });
   Promise.all([loadMaterialForm(), loadUploadedMaterials()]).catch((error) => {
     showMaterialMessage(`Не вдалося завантажити дані лекцій: ${error.message}`, true);
   });
   setInterval(refresh, 30000); // дані оновлюються самі
 })();
+async function checkAI(token) {
+    const modal = document.getElementById('riskModal');
+    const content = document.getElementById('riskContent');
+    modal.style.display = 'flex';
+    content.innerHTML = '<p>Аналізуємо дані...</p>';
+
+    try {
+        const response = await fetch(`/api/teacher/risk/${token}`);
+        if (!response.ok) throw new Error('Помилка отримання даних');
+        
+        const data = await response.json();
+        
+        // Визначаємо колір індикатора
+        let color = 'green';
+        let emoji = '✅';
+        if (data.risk_level === 'High') { color = 'red'; emoji = '🚨'; }
+        else if (data.risk_level === 'Medium') { color = 'orange'; emoji = '⚠️'; }
+
+        // Формуємо HTML звіт
+        let reasonsHtml = data.reasons.length 
+            ? `<ul style="color:#d32f2f; margin-top:8px;">${data.reasons.map(r => `<li>${r}</li>`).join('')}</ul>`
+            : '<p style="color:green;">Підозрілої активності не виявлено.</p>';
+
+        content.innerHTML = `
+            <div style="text-align:center; margin-bottom:16px;">
+                <h1 style="font-size:48px; margin:0;">${emoji}</h1>
+                <h3 style="color:${color}; margin:8px 0;">Рівень ризику: ${data.risk_level} (${data.score}/100)</h3>
+            </div>
+            <p><strong>Всього питань:</strong> ${data.metrics.questions_answered}</p>
+            <p><strong>Загальний час:</strong> ${data.metrics.total_time_sec} сек.</p>
+            <p><strong>Середній час на питання:</strong> ${data.metrics.avg_time_per_question_sec} сек.</p>
+            <p><strong>Втрата фокусу (перехід на іншу вкладку):</strong> ${data.metrics.blur_events} разів</p>
+            <p><strong>Копіювання/Вставка:</strong> ${data.metrics.copy_events} разів</p>
+            
+            <hr style="border:0; border-top:1px solid #eee; margin:16px 0;">
+            <h4>Деталі:</h4>
+            ${reasonsHtml}
+        `;
+    } catch (error) {
+        content.innerHTML = `<p style="color:red;">Помилка: ${error.message}</p>`;
+    }
+}

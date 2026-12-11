@@ -5,6 +5,7 @@
     APPS_SCRIPT_URL   - адреса Google Apps Script для запису результатів у Google Sheets
     QUIZ_DB_PATH      - шлях до файлу SQLite (за замовчуванням quiz.db поруч із кодом)
 """
+
 import csv
 import io
 import json
@@ -14,7 +15,7 @@ import secrets
 import sqlite3
 import threading
 import uuid
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Literal, Optional
@@ -34,7 +35,7 @@ from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel, ConfigDict, Field
 
 import db
-
+from risk_analysis import calculate_risk
 BASE_DIR = Path(__file__).parent
 DEFAULT_QUESTIONS = 10   # скільки питань у тесті
 MAX_QUESTIONS = 30
@@ -55,7 +56,9 @@ async def lifespan(app: FastAPI):
     # Тому на Render не потрібно зберігати quiz.db у Git.
     db.init_db()
     db.load_all()
+    sync_worker = start_sync_worker()
     yield
+    stop_sync_worker(sync_worker)
 
 
 app = FastAPI(title="Quiz App", lifespan=lifespan)
@@ -186,29 +189,134 @@ def to_local_text(created_at: str) -> str:
     except (ValueError, AttributeError):
         return created_at
 
-
 # ------------------------------------------------------- Google Sheets
+# Результат спочатку потрапляє в таблицю sync_queue (в одній транзакції з результатом),
+# а окремий фоновий працівник відправляє записи в Google і повторює спроби після збоїв.
 
-def send_to_google_sheets(row: list) -> None:
+SYNC_TIMEOUT_SEC = 10        # очікування відповіді Google на один запит
+SYNC_POLL_SEC = 15           # як часто працівник перевіряє чергу, коли його ніхто не будить
+SYNC_BATCH = 20              # скільки записів обробляємо за один прохід
+SYNC_BACKOFF_BASE_SEC = 10   # пауза після 1-ї невдачі; далі подвоюється
+SYNC_BACKOFF_MAX_SEC = 900   # але не більше 15 хвилин
+
+_sync_wakeup = threading.Event()
+_sync_stop = threading.Event()
+
+
+def enqueue_sync(conn: sqlite3.Connection, result_id: int, row: list) -> None:
+    """Додає результат у чергу. Транзакцію не завершує - це робить викликач разом із результатом."""
+    if not os.environ.get("APPS_SCRIPT_URL"):
+        return
+    now = time.time()
+    conn.execute(
+        """INSERT OR IGNORE INTO sync_queue (result_id, payload, created_at, next_retry_at)
+           VALUES (?, ?, ?, ?)""",
+        (result_id, json.dumps(row, ensure_ascii=False), now, now),
+    )
+
+
+def process_sync_queue_once() -> int:
+    """Відправляє записи, яким настав час. Повертає кількість успішно відправлених."""
     url = os.environ.get("APPS_SCRIPT_URL")
     if not url:
+        return 0
+    sent = 0
+    with closing(db.connect()) as conn:
+        due = conn.execute(
+            """SELECT id, payload, attempts FROM sync_queue
+               WHERE sync_status = 'pending' AND next_retry_at <= ?
+               
+               ORDER BY id LIMIT ?""",
+            (time.time(), SYNC_BATCH),
+        ).fetchall()
+        for item in due:
+            error = None
+
+            try:
+                response = requests.post(url, json=json.loads(item["payload"]), timeout=SYNC_TIMEOUT_SEC)
+                # Перевіряємо HTTP-статус
+                response.raise_for_status() 
+                
+                # Читаємо JSON, який повертає Google Apps Script
+                resp_data = response.json()
+                if resp_data.get("status") == "error":
+                    error = f"Apps Script error: {resp_data.get('message', 'Unknown error')}"
+                    
+            except requests.RequestException as exc:
+                error = str(exc)[:300]
+            except ValueError:
+                error = "Invalid JSON response from Apps Script"
+            except requests.RequestException as exc:
+                error = str(exc)[:300]
+
+            attempts = item["attempts"] + 1
+            if error is None:
+                conn.execute(
+                    """UPDATE sync_queue
+                       SET sync_status = 'synced', synced_at = ?, attempts = ?, error_message = NULL
+                       WHERE id = ?""",
+                    (time.time(), attempts, item["id"]),
+                )
+                sent += 1
+            else:
+                delay = min(SYNC_BACKOFF_BASE_SEC * 2 ** (attempts - 1), SYNC_BACKOFF_MAX_SEC)
+                conn.execute(
+                    """UPDATE sync_queue
+                       SET attempts = ?, next_retry_at = ?, error_message = ?
+                       WHERE id = ?""",
+                    (attempts, time.time() + delay, error, item["id"]),
+                )
+                print(f"❌ Google Sheets: {error}. Повтор через {delay} с")
+            conn.commit()
+    return sent
+
+
+def _sync_worker_loop() -> None:
+    while not _sync_stop.is_set():
+        try:
+            process_sync_queue_once()
+        except Exception as exc:  # працівник не має падати через разовий збій
+            print(f"❌ Помилка працівника синхронізації: {exc}")
+        _sync_wakeup.wait(SYNC_POLL_SEC)
+        _sync_wakeup.clear()
+
+
+def start_sync_worker():
+    """Запускає одного фонового працівника, якщо налаштовано Google Sheets."""
+    if not os.environ.get("APPS_SCRIPT_URL"):
+        return None
+    _sync_stop.clear()
+    worker = threading.Thread(target=_sync_worker_loop, name="sheets-sync", daemon=True)
+    worker.start()
+    return worker
+
+
+def stop_sync_worker(worker) -> None:
+    if worker is None:
         return
-    try:
-        response = requests.post(url, json=row, timeout=10)
-        if response.status_code == 200:
-            print("✅ Дані відправлено в Google Sheets")
-        else:
-            print(f"❌ Google Sheets: статус {response.status_code}")
-    except requests.RequestException as error:
-        print(f"❌ Google Sheets недоступний: {error}")
+    _sync_stop.set()
+    _sync_wakeup.set()
+    worker.join(timeout=SYNC_TIMEOUT_SEC + 5)
 
 
-def send_in_background(row: list) -> None:
-    """Не змушуємо студента чекати на Google: відправляємо у фоновому потоці."""
-    if os.environ.get("APPS_SCRIPT_URL"):
-        threading.Thread(target=send_to_google_sheets, args=(row,), daemon=True).start()
-
-
+@app.get("/api/teacher/sync-status", dependencies=[Depends(require_teacher)])
+def sync_status(conn: sqlite3.Connection = Depends(get_conn)):
+    """Скільки результатів уже в Google Sheets, а скільки чекає на відправку."""
+    counts = {
+        r["sync_status"]: r["n"]
+        for r in conn.execute("SELECT sync_status, COUNT(*) AS n FROM sync_queue GROUP BY sync_status")
+    }
+    last_error = conn.execute(
+        """SELECT error_message FROM sync_queue
+           WHERE sync_status = 'pending' AND error_message IS NOT NULL
+           ORDER BY id DESC LIMIT 1"""
+    ).fetchone()
+    return {
+        "pending": counts.get("pending", 0),
+        "synced": counts.get("synced", 0),
+        "last_error": last_error["error_message"] if last_error else None,
+    }
+    
 # ---------------------------------------------------------------- сторінки
 
 @app.get("/", response_class=HTMLResponse)
@@ -808,24 +916,28 @@ def finish_controlled_test(
         (session["lecture_id"],),
     ).fetchone()
 
-    conn.execute(
+    cursor = conn.execute(
         """INSERT INTO results
            (student_id, student_name, group_name, discipline_id, lecture_id, score,
-            total_questions, duration_sec, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            total_questions, duration_sec, created_at, session_token)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
         (student["id"], full_name, group_name, lecture["discipline_id"], session["lecture_id"],
-         score, total, duration, utc_iso(datetime.now(timezone.utc))),
+         score, total, duration, utc_iso(datetime.now(timezone.utc)), token),
     )
-    conn.commit()
-
-    send_in_background([
+    result_id = cursor.lastrowid
+    # Запис у чергу синхронізації - в тій самій транзакції, що й результат.
+    # Останнім елементом іде id результату: за ним Google Apps Script відсіює дублі.
+    enqueue_sync(conn, result_id, [
         now_local().strftime("%Y-%m-%d %H:%M:%S"),
         full_name,
         group_name,
         lecture["discipline"],
         lecture["lecture"],
         f"{score}/{total}",
+        result_id,
     ])
+    conn.commit()
+    _sync_wakeup.set()   # будимо працівника, щоб студент не чекав на плановий прохід
 
     percent = round(score * 100 / total, 1) if total else 0.0
     return {
@@ -860,6 +972,15 @@ _FROM = """FROM results r
 _PCT = "(r.score * 100.0 / r.total_questions)"
 
 
+@app.get("/api/teacher/risk/{token}", dependencies=[Depends(require_teacher)])
+def get_test_risk(token: str, conn: sqlite3.Connection = Depends(get_conn)):
+    """Повертає звіт про підозрілу активність для конкретної тестової сесії."""
+    session = conn.execute("SELECT 1 FROM test_sessions WHERE token = ?", (token,)).fetchone()
+    if not session:
+        raise HTTPException(status_code=404, detail="Тестову сесію не знайдено")
+    return calculate_risk(conn, token)
+
+
 @app.get("/api/groups", dependencies=[Depends(require_teacher)])
 def get_groups(conn: sqlite3.Connection = Depends(get_conn)):
     rows = conn.execute(
@@ -879,7 +1000,7 @@ def get_results(
     rows = conn.execute(
         f"""SELECT r.id, r.student_name, r.group_name, d.name AS discipline_name,
                    l.title AS lecture_title, r.score, r.total_questions,
-                   ROUND({_PCT}, 1) AS percent, r.duration_sec, r.created_at
+                   ROUND({_PCT}, 1) AS percent, r.duration_sec, r.session_token, r.created_at
             {_FROM} {where}
             ORDER BY r.created_at DESC, r.id DESC""",
         params,

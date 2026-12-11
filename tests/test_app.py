@@ -87,7 +87,7 @@ def test_pages_are_served(client):
     assert "/static/style.css?v=16" in teacher_page.text
     test_page = client.get("/test").text
     assert "/static/test.js?v=6" in test_page
-    assert "/static/teacher.js?v=7" in teacher_page.text
+    assert "/static/teacher.js?v=8" in teacher_page.text
     assert "/static/home.css?v=9" in client.get("/").text
     home_page = client.get("/").text
     assert "/static/index.js?v=6" in home_page
@@ -125,6 +125,7 @@ def test_init_db_migrates_legacy_results_table(tmp_path, monkeypatch):
     indexes = {row[1] for row in conn.execute("PRAGMA index_list(results)")}
     conn.close()
     assert "student_id" in columns
+    assert "session_token" in columns
     assert "idx_results_student" in indexes
 
 

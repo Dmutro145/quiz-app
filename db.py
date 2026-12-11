@@ -68,6 +68,7 @@ CREATE TABLE IF NOT EXISTS results (
     total_questions INTEGER NOT NULL,
     duration_sec INTEGER,
     student_id INTEGER REFERENCES students(id),
+    session_token TEXT,
     created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
 );
 
@@ -109,7 +110,23 @@ CREATE TABLE IF NOT EXISTS test_events (
     ts REAL NOT NULL
 );
 
+-- Черга синхронізації з Google Sheets (шаблон Transactional Outbox):
+-- запис потрапляє сюди в тій самій транзакції, що й результат, тож не губиться.
+CREATE TABLE IF NOT EXISTS sync_queue (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    result_id INTEGER NOT NULL UNIQUE REFERENCES results(id) ON DELETE CASCADE,
+    payload TEXT NOT NULL,
+    sync_status TEXT NOT NULL DEFAULT 'pending' CHECK (sync_status IN ('pending', 'synced')),
+    attempts INTEGER NOT NULL DEFAULT 0,
+    created_at REAL NOT NULL,
+    next_retry_at REAL NOT NULL,
+    synced_at REAL,
+    error_message TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_sync_queue_due ON sync_queue(sync_status, next_retry_at);
 CREATE INDEX IF NOT EXISTS idx_test_answers_token ON test_answers(token);
+
 CREATE INDEX IF NOT EXISTS idx_test_events_token ON test_events(token);
 CREATE INDEX IF NOT EXISTS idx_questions_lecture ON questions(lecture_id);
 CREATE INDEX IF NOT EXISTS idx_results_lecture ON results(lecture_id);
@@ -133,6 +150,8 @@ def _migrate(conn: sqlite3.Connection) -> None:
         conn.execute(
             "ALTER TABLE results ADD COLUMN student_id INTEGER REFERENCES students(id)"
         )
+    if "session_token" not in columns:
+        conn.execute("ALTER TABLE results ADD COLUMN session_token TEXT")
 
 
 def _migrate_test_sessions(conn: sqlite3.Connection) -> None:

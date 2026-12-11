@@ -72,7 +72,11 @@ def test_questions_are_served_one_by_one_and_full_flow_scores(client):
     assert all(a["answered_ts"] >= a["issued_ts"] for a in answers)
     result = conn.execute("SELECT * FROM results").fetchone()
     assert result["student_id"] is not None and result["duration_sec"] is not None
+    assert result["session_token"] == test["token"]
     conn.close()
+    teacher_results = client.get("/api/results")
+    assert teacher_results.status_code == 200
+    assert teacher_results.json()[0]["session_token"] == test["token"]
 
 
 def test_wrong_answers_and_skipped_questions(client):
@@ -155,3 +159,26 @@ def test_events_are_logged_with_position(client):
     rows = conn.execute("SELECT event_type, position, ts FROM test_events").fetchall()
     conn.close()
     assert len(rows) == 1 and rows[0]["event_type"] == "blur" and rows[0]["position"] == 0
+
+
+def test_teacher_can_get_risk_report(monkeypatch, client):
+    login_student(client)
+    test = start(client, limit=1)
+    question = test["question"]
+    client.post(f"/api/tests/{test['token']}/events", json={"event_type": "copy"})
+    answer = client.post(
+        f"/api/tests/{test['token']}/answer",
+        json={"question_id": question["id"], "selected_option": correct_option(question["id"])},
+    )
+    assert answer.status_code == 200
+
+    monkeypatch.setenv("TEACHER_PASSWORD", "risk-secret")
+    url = f"/api/teacher/risk/{test['token']}"
+    assert client.get(url).status_code == 401
+    response = client.get(url, auth=("teacher", "risk-secret"))
+    assert response.status_code == 200
+    report = response.json()
+    assert report["token"] == test["token"]
+    assert report["metrics"]["questions_answered"] == 1
+    assert report["metrics"]["copy_events"] == 1
+    assert client.get("/api/teacher/risk/unknown", auth=("teacher", "risk-secret")).status_code == 404
