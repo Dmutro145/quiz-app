@@ -137,6 +137,8 @@ CREATE INDEX IF NOT EXISTS idx_student_sessions_student ON student_sessions(stud
 def connect() -> sqlite3.Connection:
     conn = sqlite3.connect(db_path(), check_same_thread=False)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA busy_timeout=5000")
     conn.execute("PRAGMA foreign_keys = ON")
     return conn
 
@@ -165,11 +167,6 @@ def _migrate_test_sessions(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE test_sessions ADD COLUMN time_limit_sec INTEGER")
     if "finished_ts" not in columns:
         conn.execute("ALTER TABLE test_sessions ADD COLUMN finished_ts REAL")
-        
-def init_db() -> None:
-    with closing(connect()) as conn:
-        conn.executescript(SCHEMA)
-        _migrate(conn)
         
 def init_db() -> None:
     with closing(connect()) as conn:

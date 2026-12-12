@@ -9,6 +9,7 @@
   if (!lecture || !lecture.lecture_id) { location.replace('/'); return; }
 
   let token = '';
+  let presenceTimerId = null;
   let total = 0;
   let position = 0;          // номер поточного питання (з нуля), рахує сервер
   let current = null;        // поточне питання {id, text, options}
@@ -57,26 +58,46 @@
   }
 
   // ---------- старт (або продовження незавершеного тесту)
+  // ---------- старт (або продовження незавершеного тесту)
   async function begin() {
     show('loading');
     document.querySelector('.narrow').classList.remove('result-mode');
     document.querySelector('main.wrap').classList.remove('result-page');
     finished = false; busy = false; selected = null; resultData = null;
+    
     try {
       const data = await api('/api/tests/start', {
         method: 'POST', headers: JSON_HEADERS,
         body: JSON.stringify({ lecture_id: lecture.lecture_id, limit: 10 }),
       });
+      
       token = data.token;
       total = data.total;
       position = data.position;
       current = data.question;
       $('lectureTitle').textContent = data.lecture_title;
       syncTimer(data.remaining_sec);
+      
       stopTimer(); tick(); timerId = setInterval(tick, 1000);
-      if (!current) return finish();     // усі питання вже відповіли, лишилось завершити
-      show('quiz');
-      render();
+
+      // --- БЛОК ПЕРЕВІРКИ ПРИСУТНОСТІ ---
+      if (presenceTimerId) clearInterval(presenceTimerId);
+      presenceTimerId = setInterval(() => {
+        if (finished || !token) return;
+        const isPresent = window.confirm("Перевірка присутності: Будь ласка, підтвердіть, що ви продовжуєте тестування.");
+        if (isPresent) {
+          logEvent('presence_ok');
+        } else {
+          logEvent('presence_missed');
+        }
+      }, 180000); // 3 хвилини
+      // ----------------------------------
+
+      if (!current) return finish();     // Якщо питань більше немає
+      
+      show('quiz');                      // Показуємо екран з питанням
+      render();                          // Малюємо питання
+      
     } catch (error) {
       fail(error.status === 401 ? 'Щоб пройти тест, увійдіть у кабінет студента.' : error.message,
            error.status === 401);
@@ -146,8 +167,11 @@
     if (finished) return;
     finished = true;
     stopTimer();
+    if (presenceTimerId) clearInterval(presenceTimerId); // Зупиняємо перевірку присутності
+    
     $('nextBtn').disabled = true;
     $('skipBtn').disabled = true;
+    
     try {
       showResult(await api(`/api/tests/${token}/finish`, { method: 'POST' }));
     } catch (error) {

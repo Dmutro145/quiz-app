@@ -1,17 +1,17 @@
 import sqlite3
+import statistics # <-- ДОДАЙ ЦЕЙ ІМПОРТ
 from typing import Dict, Any
 
-# Порогові значення (згідно з рекомендаціями до курсової)
-MIN_SEC_PER_QUESTION = 3.0      # Якщо швидше 3 сек/питання — високий ризик
-MAX_BLUR_EVENTS = 3             # Якщо студент відволікався більше 3 разів — підозріло
-MAX_COPY_EVENTS = 1             # Будь-яке копіювання під час тесту — привід для перевірки
+# Порогові значення
+MIN_SEC_PER_QUESTION = 3.0      
+MAX_BLUR_EVENTS = 3             
+MAX_COPY_EVENTS = 1             
 
 def calculate_risk(conn: sqlite3.Connection, token: str) -> Dict[str, Any]:
     """Аналізує часові характеристики та події для конкретної сесії."""
     
-    # 1. Отримуємо часові інтервали відповідей
     answers = conn.execute(
-        """SELECT issued_ts, answered_ts FROM test_answers
+        """SELECT issued_ts, answered_ts FROM test_answers 
            WHERE token = ? AND answered_ts IS NOT NULL 
            ORDER BY id""", (token,)
     ).fetchall()
@@ -24,7 +24,7 @@ def calculate_risk(conn: sqlite3.Connection, token: str) -> Dict[str, Any]:
     avg_time = total_time / len(intervals)
     min_time = min(intervals)
     
-    # 2. Отримуємо підозрілі події
+    # Отримуємо підозрілі події
     events = conn.execute(
         "SELECT event_type, COUNT(*) as count FROM test_events WHERE token = ? GROUP BY event_type", 
         (token,)
@@ -33,38 +33,59 @@ def calculate_risk(conn: sqlite3.Connection, token: str) -> Dict[str, Any]:
     
     blur_count = event_counts.get("blur", 0) + event_counts.get("hidden", 0)
     copy_count = event_counts.get("copy", 0) + event_counts.get("paste", 0)
+    presence_missed = event_counts.get("presence_missed", 0)
 
-    # 3. Формуємо звіт
     reasons = []
-    score = 0  # 0 - все добре, 100 - максимальна підозра
+    score = 0  
 
-    # Аналіз швидкості
+    # 1. Аналіз швидкості (базовий)
     if avg_time < MIN_SEC_PER_QUESTION:
         reasons.append(f"Аномально висока швидкість: {avg_time:.1f} сек/питання (поріг < {MIN_SEC_PER_QUESTION})")
-        score += 60
+        score += 50
     elif min_time < 1.0 and len(intervals) > 3:
         reasons.append(f"Занадто швидка відповідь на деякі питання: {min_time:.1f} сек.")
         score += 20
 
-    # Аналіз подій (фокус, копіювання)
+    # 2. Аналіз рівномірності (однакові інтервали - ознака бота)
+    if len(intervals) >= 5:
+        stdev = statistics.stdev(intervals)
+        if stdev < 0.5: # Якщо відхилення менше 0.5 секунди
+            reasons.append(f"Підозріло рівномірні інтервали між відповідями (StDev: {stdev:.2f} с)")
+            score += 40
+
+    # 3. Різке збільшення швидкості в 5 разів
+    if len(intervals) >= 6:
+        mid = len(intervals) // 2
+        first_half_avg = sum(intervals[:mid]) / mid
+        second_half_avg = sum(intervals[mid:]) / (len(intervals) - mid)
+        if second_half_avg > 0 and (first_half_avg / second_half_avg) >= 5.0:
+            reasons.append("Різке збільшення швидкості відповідей у 5+ разів (можливе підключення ШІ)")
+            score += 30
+
+    # 4. Загальний час (3-60 с, 1-4 хв, 4-15 хв) -> адаптовано під 10 питань
+    if total_time < 60 and len(intervals) >= 10:
+        reasons.append(f"Тест пройдено підозріло швидко: {total_time:.0f} сек. (Високий ризик)")
+        score += 40
+    elif total_time < 240 and len(intervals) >= 10:
+        reasons.append(f"Швидке проходження тесту: {total_time:.0f} сек. (Потребує аналізу)")
+        score += 15
+
+    # 5. Аналіз подій
     if blur_count > MAX_BLUR_EVENTS:
         reasons.append(f"Часті втрати фокусу вікна: {blur_count} разів")
         score += 30
-    elif blur_count > 0:
-        reasons.append(f"Втрата фокусу вікна: {blur_count} разів")
-        score += 10
-
+    
     if copy_count >= MAX_COPY_EVENTS:
         reasons.append(f"Зафіксовано спроби копіювання/вставки: {copy_count} разів")
         score += 40
 
-    # Визначаємо рівень ризику
-    if score >= 60:
-        risk_level = "High"
-    elif score >= 30:
-        risk_level = "Medium"
-    else:
-        risk_level = "Low"
+    if presence_missed > 0:
+        reasons.append(f"Студент не підтвердив присутність: {presence_missed} разів")
+        score += 50 
+
+    if score >= 60: risk_level = "High"
+    elif score >= 30: risk_level = "Medium"
+    else: risk_level = "Low"
 
     return {
         "token": token,

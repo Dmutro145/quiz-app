@@ -246,8 +246,6 @@ def process_sync_queue_once() -> int:
                 error = str(exc)[:300]
             except ValueError:
                 error = "Invalid JSON response from Apps Script"
-            except requests.RequestException as exc:
-                error = str(exc)[:300]
 
             attempts = item["attempts"] + 1
             if error is None:

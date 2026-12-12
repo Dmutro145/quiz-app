@@ -13,4 +13,4 @@
 1. Створіть віртуальне середовище та активуйте його:
    ```bash
    python -m venv .venv
-   source .venv/bin/activate  # Для Windows: .venv\Scripts\activate
+   .venv\Scripts\activate  # Для Windows
