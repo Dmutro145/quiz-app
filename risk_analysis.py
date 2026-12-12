@@ -1,5 +1,5 @@
 import sqlite3
-import statistics # <-- ДОДАЙ ЦЕЙ ІМПОРТ
+import statistics
 from typing import Dict, Any
 
 # Порогові значення
@@ -33,10 +33,12 @@ def calculate_risk(conn: sqlite3.Connection, token: str) -> Dict[str, Any]:
     
     blur_count = event_counts.get("blur", 0) + event_counts.get("hidden", 0)
     copy_count = event_counts.get("copy", 0) + event_counts.get("paste", 0)
+    
+    presence_ok = event_counts.get("presence_ok", 0)
     presence_missed = event_counts.get("presence_missed", 0)
 
     reasons = []
-    score = 0  
+    score = 0  # <--- ВАЖЛИВО: ініціалізація змінної score
 
     # 1. Аналіз швидкості (базовий)
     if avg_time < MIN_SEC_PER_QUESTION:
@@ -49,7 +51,7 @@ def calculate_risk(conn: sqlite3.Connection, token: str) -> Dict[str, Any]:
     # 2. Аналіз рівномірності (однакові інтервали - ознака бота)
     if len(intervals) >= 5:
         stdev = statistics.stdev(intervals)
-        if stdev < 0.5: # Якщо відхилення менше 0.5 секунди
+        if stdev < 0.5:
             reasons.append(f"Підозріло рівномірні інтервали між відповідями (StDev: {stdev:.2f} с)")
             score += 40
 
@@ -62,7 +64,7 @@ def calculate_risk(conn: sqlite3.Connection, token: str) -> Dict[str, Any]:
             reasons.append("Різке збільшення швидкості відповідей у 5+ разів (можливе підключення ШІ)")
             score += 30
 
-    # 4. Загальний час (3-60 с, 1-4 хв, 4-15 хв) -> адаптовано під 10 питань
+    # 4. Загальний час 
     if total_time < 60 and len(intervals) >= 10:
         reasons.append(f"Тест пройдено підозріло швидко: {total_time:.0f} сек. (Високий ризик)")
         score += 40
@@ -79,9 +81,11 @@ def calculate_risk(conn: sqlite3.Connection, token: str) -> Dict[str, Any]:
         reasons.append(f"Зафіксовано спроби копіювання/вставки: {copy_count} разів")
         score += 40
 
-    if presence_missed > 0:
-        reasons.append(f"Студент не підтвердив присутність: {presence_missed} разів")
-        score += 50 
+    # 6. Аналіз присутності (Серверна перевірка)
+    expected_checks = max(1, int(total_time // 180))
+    if presence_ok < expected_checks or presence_missed > 0:
+        reasons.append(f"Проблеми з присутністю: очікувалось {expected_checks} перевірок, підтверджено {presence_ok}, пропущено {presence_missed}")
+        score += 50
 
     if score >= 60: risk_level = "High"
     elif score >= 30: risk_level = "Medium"
