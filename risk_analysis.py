@@ -82,7 +82,7 @@ def calculate_risk(conn: sqlite3.Connection, token: str) -> Dict[str, Any]:
         score += 40
 
     # 6. Аналіз присутності (Серверна перевірка)
-    expected_checks = max(1, int(total_time // 180))
+    expected_checks = int(total_time // 180)
     if presence_ok < expected_checks or presence_missed > 0:
         reasons.append(f"Проблеми з присутністю: очікувалось {expected_checks} перевірок, підтверджено {presence_ok}, пропущено {presence_missed}")
         score += 50

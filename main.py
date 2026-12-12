@@ -747,8 +747,10 @@ def start_controlled_test(
 ):
     """Починає тест (або продовжує незавершений) і видає поточне питання."""
     lecture = conn.execute("SELECT id, title FROM lectures WHERE id = ?", (body.lecture_id,)).fetchone()
-    ids = [r["id"] for r in conn.execute("SELECT id FROM questions WHERE lecture_id = ?", (body.lecture_id,))]
-    if not lecture or not ids:
+    questions = conn.execute(
+        "SELECT id, difficulty FROM questions WHERE lecture_id = ?", (body.lecture_id,)
+    ).fetchall()
+    if not lecture or not questions:
         raise HTTPException(status_code=404, detail="Питання для цієї лекції не знайдені")
 
     now = time.time()
@@ -762,7 +764,24 @@ def start_controlled_test(
     ).fetchone()
     if session is None:
         token = uuid.uuid4().hex
-        chosen = random.sample(ids, min(DEFAULT_QUESTIONS, len(ids)))
+        q1 = [q["id"] for q in questions if q["difficulty"] == 1]
+        q2 = [q["id"] for q in questions if q["difficulty"] == 2]
+        q3 = [q["id"] for q in questions if q["difficulty"] == 3]
+
+        chosen = []
+        if len(q1) >= 4:
+            chosen.extend(random.sample(q1, 4))
+        if len(q2) >= 4:
+            chosen.extend(random.sample(q2, 4))
+        if len(q3) >= 2:
+            chosen.extend(random.sample(q3, 2))
+
+        if len(chosen) < DEFAULT_QUESTIONS:
+            selected_ids = set(chosen)
+            remaining = [q["id"] for q in questions if q["id"] not in selected_ids]
+            chosen.extend(random.sample(
+                remaining, min(DEFAULT_QUESTIONS - len(chosen), len(remaining))
+            ))
         cutoff = utc_iso(datetime.now(timezone.utc) - timedelta(hours=SESSION_TTL_HOURS))
         conn.execute("DELETE FROM test_sessions WHERE created_at < ?", (cutoff,))
         conn.execute(

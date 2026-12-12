@@ -1,8 +1,7 @@
 # Quiz App
 
-## Запуск (Windows)
-```bash
-python -m venv .venv
-.venv\Scripts\activate
-pip install -r requirements.txt
-uvicorn main:app --reload
+## Налаштування середовища
+Створіть файл `.env` у корені проєкту:
+```env
+TEACHER_PASSWORD=admin
+APPS_SCRIPT_URL=your_script_url
