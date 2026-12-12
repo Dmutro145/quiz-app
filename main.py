@@ -672,7 +672,6 @@ MAX_EVENTS_PER_TEST = 500       # захист журналу подій від 
 
 class StartRequest(BaseModel):
     lecture_id: int
-    limit: int = Field(default=DEFAULT_QUESTIONS, ge=1, le=MAX_QUESTIONS)
 
 
 class AnswerRequest(BaseModel):
@@ -761,10 +760,9 @@ def start_controlled_test(
            ORDER BY started_ts DESC LIMIT 1""",
         (student["id"], body.lecture_id, now),
     ).fetchone()
-
     if session is None:
         token = uuid.uuid4().hex
-        chosen = random.sample(ids, min(body.limit, len(ids)))
+        chosen = random.sample(ids, min(DEFAULT_QUESTIONS, len(ids)))
         cutoff = utc_iso(datetime.now(timezone.utc) - timedelta(hours=SESSION_TTL_HOURS))
         conn.execute("DELETE FROM test_sessions WHERE created_at < ?", (cutoff,))
         conn.execute(

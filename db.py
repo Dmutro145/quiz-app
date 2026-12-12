@@ -46,6 +46,7 @@ CREATE TABLE IF NOT EXISTS questions (
     option_b TEXT NOT NULL,
     option_c TEXT NOT NULL,
     option_d TEXT NOT NULL,
+    difficulty INTEGER DEFAULT 1,
     correct TEXT NOT NULL CHECK (correct IN ('A','B','C','D'))
 );
 
@@ -145,6 +146,10 @@ def connect() -> sqlite3.Connection:
 
 def _migrate(conn: sqlite3.Connection) -> None:
     """Підтримка старих баз."""
+    question_columns = {row["name"] for row in conn.execute("PRAGMA table_info(questions)")}
+    if "difficulty" not in question_columns:
+        conn.execute("ALTER TABLE questions ADD COLUMN difficulty INTEGER DEFAULT 1")
+
     columns = {row["name"] for row in conn.execute("PRAGMA table_info(results)")}
     if "duration_sec" not in columns:
         conn.execute("ALTER TABLE results ADD COLUMN duration_sec INTEGER")
@@ -189,6 +194,10 @@ def _import_row(conn: sqlite3.Connection, row: dict) -> None:
     text = _clean(row, "question")
     options = [_clean(row, key) for key in "abcd"]
     correct = _clean(row, "correct").upper()
+    try:
+        difficulty = int(row.get("difficulty", 1))
+    except (TypeError, ValueError):
+        difficulty = 1
 
     if not (discipline and lecture and text):
         raise ValueError("порожня дисципліна, лекція або текст питання")
@@ -218,18 +227,17 @@ def _import_row(conn: sqlite3.Connection, row: dict) -> None:
     if existing:
         conn.execute(
             """UPDATE questions
-               SET option_a=?, option_b=?, option_c=?, option_d=?, correct=?
+               SET option_a=?, option_b=?, option_c=?, option_d=?, correct=?, difficulty=?
                WHERE id=?""",
-            (*options, correct, existing["id"]),
+            (*options, correct, difficulty, existing["id"]),
         )
     else:
         conn.execute(
             """INSERT INTO questions
-               (lecture_id, text, option_a, option_b, option_c, option_d, correct)
-               VALUES (?, ?, ?, ?, ?, ?, ?)""",
-            (lecture_id, text, *options, correct),
+               (lecture_id, text, option_a, option_b, option_c, option_d, correct, difficulty)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+            (lecture_id, text, *options, correct, difficulty),
         )
-
 
 def load_csv(path) -> int:
     count = 0

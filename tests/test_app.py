@@ -4,6 +4,7 @@ import sqlite3
 from pathlib import Path
 
 import db
+from main import DEFAULT_QUESTIONS
 
 
 # ----------------------------------------------------------------- допоміжні функції
@@ -37,7 +38,7 @@ def start_test(client, lecture_id=None, limit=10):
     if not client.get("/api/student/me").json()["authenticated"]:
         make_student(client)
     lecture_id = lecture_id or first_lecture_id(client)
-    response = client.post("/api/tests/start", json={"lecture_id": lecture_id, "limit": limit})
+    response = client.post("/api/tests/start", json={"lecture_id": lecture_id})
     assert response.status_code == 200, response.text
     return response.json()
 
@@ -229,10 +230,10 @@ def test_option_order_is_random(client):
     assert len(first_keys) > 1
 
 
-def test_limit_is_respected_and_validated(client):
+def test_server_controls_question_limit(client):
     lecture_id = first_lecture_id(client)
-    assert start_test(client, lecture_id, limit=5)["total"] == 5
-    assert client.post("/api/tests/start", json={"lecture_id": lecture_id, "limit": 0}).status_code == 422
+    assert start_test(client, lecture_id)["total"] == DEFAULT_QUESTIONS
+    assert client.post("/api/tests/start", json={"lecture_id": lecture_id, "limit": 1}).status_code == 200
     assert client.post("/api/tests/start", json={"lecture_id": 99999}).status_code == 404
 
 

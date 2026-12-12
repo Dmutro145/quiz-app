@@ -81,16 +81,26 @@
       stopTimer(); tick(); timerId = setInterval(tick, 1000);
 
       // --- БЛОК ПЕРЕВІРКИ ПРИСУТНОСТІ ---
-      if (presenceTimerId) clearInterval(presenceTimerId);
+            if (presenceTimerId) clearInterval(presenceTimerId);
       presenceTimerId = setInterval(() => {
         if (finished || !token) return;
-        const isPresent = window.confirm("Перевірка присутності: Будь ласка, підтвердіть, що ви продовжуєте тестування.");
-        if (isPresent) {
-          logEvent('presence_ok');
-        } else {
-          logEvent('presence_missed');
-        }
-      }, 180000); // 3 хвилини
+        
+        // Використовуємо кастомний confirm з таймаутом
+        let userResponded = false;
+        const timeoutId = setTimeout(() => {
+            if (!userResponded) {
+                logEvent('presence_missed');
+                alert("Час на підтвердження присутності вичерпано!");
+            }
+        }, 15000);
+
+        // Тут імітація confirm
+        const isPresent = window.confirm("Перевірка присутності! Натисніть ОК протягом 15 секунд.");
+        userResponded = true;
+        clearTimeout(timeoutId);
+
+        logEvent(isPresent ? 'presence_ok' : 'presence_missed');
+      }, 180000);
       // ----------------------------------
 
       if (!current) return finish();     // Якщо питань більше немає

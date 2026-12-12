@@ -29,7 +29,7 @@ class RealStudentUser(HttpUser):
                 # 3. Стартуємо тест
                 response = self.client.post(
                     "/api/tests/start",
-                    json={"lecture_id": 1, "limit": 5},
+                    json={"lecture_id": 1},
                     name="/api/tests/start",
                 )
                 if response.status_code == 200:

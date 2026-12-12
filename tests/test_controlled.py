@@ -51,7 +51,7 @@ def test_start_requires_login(client):
 def test_start_gives_one_question_without_correct_answer(client):
     login_student(client)
     test = start(client)
-    assert test["total"] == 3 and test["position"] == 0
+    assert test["total"] == 10 and test["position"] == 0
     assert test["remaining_sec"] > 590
     assert "correct" not in str(test)
     assert len(test["question"]["options"]) == 4
@@ -64,11 +64,11 @@ def test_questions_are_served_one_by_one_and_full_flow_scores(client):
     done = client.post(f"/api/tests/{test['token']}/finish")
     assert done.status_code == 200
     data = done.json()
-    assert data["score"] == 3 and data["total"] == 3 and data["passed"] is True
+    assert data["score"] == 10 and data["total"] == 10 and data["passed"] is True
     assert all(len(item["options"]) == 4 for item in data["review"])
     conn = raw_db()
     answers = conn.execute("SELECT * FROM test_answers WHERE token = ? ORDER BY position", (test["token"],)).fetchall()
-    assert len(answers) == 3
+    assert len(answers) == 10
     assert all(a["answered_ts"] >= a["issued_ts"] for a in answers)
     result = conn.execute("SELECT * FROM results").fetchone()
     assert result["student_id"] is not None and result["duration_sec"] is not None
@@ -86,7 +86,7 @@ def test_wrong_answers_and_skipped_questions(client):
     client.post(f"/api/tests/{test['token']}/answer", json={"question_id": first["id"], "selected_option": None})
     done = client.post(f"/api/tests/{test['token']}/finish").json()
     assert done["score"] == 0
-    assert sum(1 for i in done["review"] if i["selected_option"] is None) == 3
+    assert sum(1 for i in done["review"] if i["selected_option"] is None) == 10
 
 
 def test_cannot_answer_wrong_or_old_question(client):
