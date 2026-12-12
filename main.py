@@ -36,6 +36,8 @@ from pydantic import BaseModel, ConfigDict, Field
 
 import db
 from risk_analysis import calculate_risk
+from dotenv import load_dotenv
+load_dotenv()
 BASE_DIR = Path(__file__).parent
 DEFAULT_QUESTIONS = 10   # скільки питань у тесті
 MAX_QUESTIONS = 30

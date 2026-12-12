@@ -7,31 +7,21 @@ class RealStudentUser(HttpUser):
 
     def on_start(self):
         self.current_question = None
-        
-        # 1. Створюємо унікального студента (оскільки пароль викладача не потрібен)
         self.login_name = f"load_{random.randint(1, 100000)}"
         
-        res = self.client.post("/api/teacher/students", json={
-            "login": self.login_name, "full_name": "Тест Навантаження", "group_name": "LOAD"
-        }, name="/api/teacher/students")
+        # Використовуємо Basic Auth (логін teacher, пароль admin)
+        res = self.client.post(
+            "/api/teacher/students", 
+            auth=("teacher", "admin"), 
+            json={"login": self.login_name, "full_name": "Тест Навантаження", "group_name": "LOAD"}
+        )
         
         if res.status_code == 200:
             generated_password = res.json().get("password")
-            
-            # 2. Логінимось як студент
-            login_res = self.client.post(
-                "/api/student/login",
-                json={"login": self.login_name, "password": generated_password},
-                name="/api/student/login",
-            )
+            login_res = self.client.post("/api/student/login", json={"login": self.login_name, "password": generated_password})
             
             if login_res.status_code == 200:
-                # 3. Стартуємо тест
-                response = self.client.post(
-                    "/api/tests/start",
-                    json={"lecture_id": 1},
-                    name="/api/tests/start",
-                )
+                response = self.client.post("/api/tests/start", json={"lecture_id": 1})
                 if response.status_code == 200:
                     self.test_data = response.json()
                     self.token = self.test_data["token"]
@@ -48,22 +38,15 @@ class RealStudentUser(HttpUser):
         if not self.current_question:
             return
 
-        # Відповідаємо на питання
-        response = self.client.post(f"/api/tests/{self.token}/answer", json={
+        response = self.client.post(f"/api/tests/{self.token}/answer", name="/api/tests/answer", json={
             "question_id": self.current_question["id"],
             "selected_option": "A"
-        }, name="/api/tests/{token}/answer")
+        })
         
         if response.status_code == 200:
             data = response.json()
             self.current_question = data.get("question")
             
-            # Якщо питань більше немає - завершуємо тест
             if not self.current_question:
-                self.client.post(
-                    f"/api/tests/{self.token}/finish",
-                    name="/api/tests/{token}/finish",
-                )
-                # Замість того, щоб "вбивати" користувача, ми просто чекаємо, 
-                # поки Locust сам не завершить тест
+                self.client.post(f"/api/tests/{self.token}/finish", name="/api/tests/finish")
                 self.current_question = None 

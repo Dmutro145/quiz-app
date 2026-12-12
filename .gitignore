@@ -5,3 +5,7 @@ __pycache__/
 uploads/
 quiz.db
 *.db
+.coverage
+fix_csv.py
+clean_csv.py
+final_fix.py
